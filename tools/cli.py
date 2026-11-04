@@ -130,6 +130,105 @@ def _fix_register(args: argparse.Namespace) -> int:
     return 0
 
 
+def _evolve_signals(args: argparse.Namespace) -> int:
+    """看信号：哪类信号、多少条、会不会变成候选。"""
+    from engine.evolution.signals import extract, score_signals
+
+    signals = score_signals(extract(limit=args.limit))
+    if not signals:
+        print("没有信号（query_trace 为空，或链路还没产生可用的痕迹）")
+        return 0
+    print(f"{len(signals)} 条信号（已按 权重×频次×列权重 排序）：")
+    for sig in signals[: args.top]:
+        detail = sig.detail or {}
+        print(
+            f"  {sig.weight:5.2f}  {sig.kind:20s} {(sig.table or '-')}.{sig.column or '-'} "
+            f"{sig.alias or ''} 频次={detail.get('freq')} ｜ {(sig.question or '')[:34]}"
+        )
+    actionable = [s for s in signals if s.kind in ("repair_success", "explicit_correction")]
+    print(f"\n可自动成候选：{len(actionable)} 条（其余 {len(signals) - len(actionable)} 条只进复核队列）")
+    return 0
+
+
+def _evolve_propose(args: argparse.Namespace) -> int:
+    from engine.evolution.signals import extract, propose, score_signals, write_candidates
+
+    proposals = propose(score_signals(extract(limit=args.limit)), min_score=args.min_score)
+    if not proposals:
+        print("没有达到阈值的候选")
+        return 0
+    for prop in proposals:
+        print(f"  候选 {prop.score:.2f}  {prop.name} + 别名「{prop.alias}」 ｜ {prop.reason}")
+    if args.write:
+        written = write_candidates(proposals)
+        print(f"\n已写入 {len(written)} 条 candidate 别名（不会进快照，需走变更集签署）")
+    else:
+        print("\n（未写库。加 --write 才写入 candidate）")
+    return 0
+
+
+def _evolve_changeset(args: argparse.Namespace) -> int:
+    from engine.evolution.signals import extract, propose, score_signals
+    from engine.evolution.changeset import from_proposals
+
+    proposals = propose(score_signals(extract(limit=args.limit)), min_score=args.min_score)
+    if not proposals:
+        print("没有可用的候选，变更集未创建")
+        return 1
+    cs_id = from_proposals(args.title, proposals)
+    print(f"变更集 {cs_id} 已创建（draft）：{len(proposals)} 条候选")
+    print("下一步：python tools/cli.py evolve replay --id", cs_id)
+    return 0
+
+
+def _evolve_replay(args: argparse.Namespace) -> int:
+    from engine.evolution.changeset import replay
+
+    outcome = replay(args.id, limit=args.limit)
+    print(f"回放 {outcome.run_id} · 题数 {outcome.total} · 结论 {outcome.verdict}")
+    print(f"  {outcome.detail.get('note', '')}")
+    print(f"  题号 {', '.join(outcome.qids) or '（无）'}")
+    for item in outcome.items:
+        print(f"    {item['qid']}: {item['verdict_before']} → {item['verdict_after']}")
+    return 0 if outcome.verdict != "reject" else 2
+
+
+def _evolve_sign(args: argparse.Namespace) -> int:
+    from engine.evolution.changeset import sign
+
+    try:
+        result = sign(args.id, operator=args.operator)
+    except RuntimeError as exc:
+        print(f"不能签署：{exc}")
+        return 1
+    print(f"已签署：快照 {result['snapshot_id']}，落库 {result['applied']} 条变更")
+    return 0
+
+
+def _evolve_rollback(args: argparse.Namespace) -> int:
+    from engine.evolution.changeset import rollback
+
+    try:
+        result = rollback(args.id, operator=args.operator)
+    except RuntimeError as exc:
+        print(f"不能回滚：{exc}")
+        return 1
+    print(
+        f"已回滚：快照回到 {result['snapshot_id']}，撤销 {result['reverted']} 条，"
+        f"补偿变更集 {result['compensation_changeset_id']}"
+    )
+    return 0
+
+
+def _evolve_equivalence(args: argparse.Namespace) -> int:
+    from engine.evolution.changeset import equivalence_check
+
+    result = equivalence_check(args.id)
+    print(f"基线快照 {result['base_snapshot']} · overlay 指纹 {result['overlay_fingerprint']}")
+    print("空变更集等价性：" + ("通过" if result["same_content"] else "不通过"))
+    return 0 if result["same_content"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bi-lex")
     sub = ap.add_subparsers(dest="group", required=True)
@@ -168,6 +267,45 @@ def build_parser() -> argparse.ArgumentParser:
     reg.add_argument("--question", required=True)
     reg.add_argument("--sql", required=True)
     reg.set_defaults(func=_fix_register)
+
+    evolve = sub.add_parser("evolve")
+    ev_sub = evolve.add_subparsers(dest="action", required=True)
+
+    ev_sig = ev_sub.add_parser("signals")
+    ev_sig.add_argument("--limit", type=int, default=500)
+    ev_sig.add_argument("--top", type=int, default=15)
+    ev_sig.set_defaults(func=_evolve_signals)
+
+    ev_prop = ev_sub.add_parser("propose")
+    ev_prop.add_argument("--limit", type=int, default=500)
+    ev_prop.add_argument("--min-score", type=float, default=0.4)
+    ev_prop.add_argument("--write", action="store_true")
+    ev_prop.set_defaults(func=_evolve_propose)
+
+    ev_cs = ev_sub.add_parser("changeset")
+    ev_cs.add_argument("--title", default="自动生成的变更集")
+    ev_cs.add_argument("--limit", type=int, default=500)
+    ev_cs.add_argument("--min-score", type=float, default=0.4)
+    ev_cs.set_defaults(func=_evolve_changeset)
+
+    ev_rep = ev_sub.add_parser("replay")
+    ev_rep.add_argument("--id", type=int, required=True)
+    ev_rep.add_argument("--limit", type=int, default=8)
+    ev_rep.set_defaults(func=_evolve_replay)
+
+    ev_sign = ev_sub.add_parser("sign")
+    ev_sign.add_argument("--id", type=int, required=True)
+    ev_sign.add_argument("--operator", default="cli")
+    ev_sign.set_defaults(func=_evolve_sign)
+
+    ev_rb = ev_sub.add_parser("rollback")
+    ev_rb.add_argument("--id", type=int, required=True)
+    ev_rb.add_argument("--operator", default="cli")
+    ev_rb.set_defaults(func=_evolve_rollback)
+
+    ev_eq = ev_sub.add_parser("equivalence")
+    ev_eq.add_argument("--id", type=int, required=True)
+    ev_eq.set_defaults(func=_evolve_equivalence)
 
     sub.add_parser("verify").set_defaults(func=_verify)
     return ap

@@ -92,12 +92,17 @@ def answer(
     lex_snapshot_id: int | None = None,
     schema_id: int | None = None,
     persist: bool = True,
+    bundle: SnapshotBundle | None = None,
 ) -> Answer:
+    """`bundle` 是给 S8 回放留的口子：直接喂一个 overlay 视图（D6），不碰 `lex_pointer`。
+
+    其它调用方一律不传 —— 在线的知识来源只能是"指针指向的那个快照"。
+    """
     started = time.perf_counter()
     trace_id = new_trace_id()
 
     schema = get_schema(schema_id)
-    bundle = load_snapshot(lex_snapshot_id)
+    bundle = bundle if bundle is not None else load_snapshot(lex_snapshot_id)
     ctx = retrieve(question, bundle)
     time_range = extract_time_range(question)
 

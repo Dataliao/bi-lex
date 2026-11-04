@@ -119,12 +119,21 @@ def _entity_payload(e: LexEntity) -> dict[str, Any]:
     }
 
 
-def add_alias(session: Session, entity_id: int, alias: str, alias_type: str = "term") -> None:
+def add_alias(
+    session: Session, entity_id: int, alias: str, alias_type: str = "term",
+    status: str = "candidate",
+) -> None:
+    """别名与实体同样有状态。**新建默认 candidate** —— 别名也是知识，也要过审核。
+
+    例外只在冷启动：`bootstrap` 建的实体走 `promote_all()`，别名随之放行（见 `transition`）。
+    """
     exists = session.execute(
         select(LexAlias.id).filter_by(entity_id=entity_id, alias=alias, alias_type=alias_type)
     ).scalar_one_or_none()
     if exists is None:
-        session.add(LexAlias(entity_id=entity_id, alias=alias, alias_type=alias_type))
+        session.add(
+            LexAlias(entity_id=entity_id, alias=alias, alias_type=alias_type, status=status)
+        )
 
 
 def add_evidence(
@@ -153,8 +162,18 @@ def transition(
     src = entity.status
     ensure_transition(src, dst)
     before = _entity_payload(entity)
+    before_alias = [
+        a.alias for a in session.execute(
+            select(LexAlias).filter_by(entity_id=entity.id)
+        ).scalars()
+    ]
     entity.status = dst
     entity.version_no += 1
+    # 别名跟实体走：实体放行，它的别名一起放行；实体下架，别名一起下架。
+    # 不这样做的话，'active 实体 + candidate 别名' 会在下一次 build_snapshot 里混进线上（S8 验收④）。
+    alias_status = "active" if dst in RETRIEVABLE else "deprecated"
+    for alias in session.execute(select(LexAlias).filter_by(entity_id=entity.id)).scalars():
+        alias.status = alias_status
     session.add(
         LexVersion(
             entity_id=entity.id, version_no=entity.version_no, action="transition",
@@ -165,7 +184,10 @@ def transition(
     session.add(
         LexAudit(
             actor=operator, action="transition", target=f"entity:{entity.id}",
-            payload={"from": src, "to": dst, "reason": reason},
+            payload={
+                "from": src, "to": dst, "reason": reason,
+                "aliases": before_alias, "alias_status": alias_status,
+            },
         )
     )
 
@@ -199,7 +221,9 @@ def build_snapshot(created_by: str = "bootstrap", note: str | None = None) -> Sn
             .scalars().all()
         )
         aliases_by_entity: dict[int, list[str]] = {}
-        for alias in s.execute(select(LexAlias).where(LexAlias.status != "deprecated")).scalars():
+        for alias in s.execute(
+            select(LexAlias).where(LexAlias.status.in_(tuple(RETRIEVABLE)))
+        ).scalars():
             aliases_by_entity.setdefault(alias.entity_id, []).append(alias.alias)
 
         content = _serialize(entities, aliases_by_entity)

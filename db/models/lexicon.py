@@ -155,6 +155,9 @@ class LexChangeset(Base, TimestampMixin):
     candidate_snapshot_id: Mapped[int | None] = mapped_column(BigInteger)
     replay_run_id: Mapped[int | None] = mapped_column(BigInteger)
     verdict: Mapped[str | None] = mapped_column(String(16))
+    # 变更集必须**自包含**：payload 里放 [{op, entity_type, name, alias, reason, score}]。
+    # 21 张表不变，只加一列 —— 没有它，变更集就只能靠"事后猜哪些候选属于它"，复核无从谈起（D5）。
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     signed_by: Mapped[str | None] = mapped_column(String(64))
     signed_at: Mapped[datetime | None] = mapped_column(DateTime)
 

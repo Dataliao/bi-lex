@@ -44,9 +44,23 @@ WEIGHTS = {
 }
 
 _lock = threading.Lock()
-_ac_cache: dict[int, Automaton] = {}
-_item_cache: dict[int, dict[int, dict[str, Any]]] = {}
-_vector_cache: dict[int, VectorIndex] = {}
+_ac_cache: dict[str, Automaton] = {}
+_item_cache: dict[str, dict[int, dict[str, Any]]] = {}
+_vector_cache: dict[str, VectorIndex] = {}
+
+
+def _cache_key(bundle: SnapshotBundle) -> str:
+    """`snapshot_id + content_hash`。
+
+    🔴 只按 id 缓存会串味：overlay 视图（D6）刻意沿用基线的 id，内容却不同 ——
+    回放时拿到基线的索引，整个"候选变更有没有用"就全是假的。
+    """
+    return f"{bundle.snapshot_id}:{bundle.content_hash}"
+
+
+def is_overlay(bundle: SnapshotBundle) -> bool:
+    """overlay 指纹以 `ov:` 开头（见 `engine/evolution/overlay.py`）。"""
+    return str(bundle.content_hash).startswith("ov:")
 
 
 @dataclass
@@ -93,9 +107,10 @@ class RecallResult:
 # 索引构建
 # ----------------------------------------------------------------------
 def _build_index(bundle: SnapshotBundle) -> tuple[Automaton, dict[int, dict[str, Any]]]:
+    key = _cache_key(bundle)
     with _lock:
-        if bundle.snapshot_id in _ac_cache:
-            return _ac_cache[bundle.snapshot_id], _item_cache[bundle.snapshot_id]
+        if key in _ac_cache:
+            return _ac_cache[key], _item_cache[key]
 
         ac = Automaton()
         items: dict[int, dict[str, Any]] = {}
@@ -108,8 +123,8 @@ def _build_index(bundle: SnapshotBundle) -> tuple[Automaton, dict[int, dict[str,
                     ac.add(pattern, weight=weight, entity_id=item["id"], entity_type=etype)
 
         ac.build()
-        _ac_cache[bundle.snapshot_id] = ac
-        _item_cache[bundle.snapshot_id] = items
+        _ac_cache[key] = ac
+        _item_cache[key] = items
         log.info("检索索引就绪 snapshot={} 条目={}", bundle.snapshot_id, len(items))
         return ac, items
 
@@ -141,11 +156,12 @@ def _patterns(item: dict[str, Any], etype: str) -> list[tuple[str, float]]:
 
 
 def _vector_index(bundle: SnapshotBundle) -> VectorIndex:
-    idx = _vector_cache.get(bundle.snapshot_id)
+    key = _cache_key(bundle)
+    idx = _vector_cache.get(key)
     if idx is None:
         idx = VectorIndex(bundle.snapshot_id)
         idx.ensure(bundle)
-        _vector_cache[bundle.snapshot_id] = idx
+        _vector_cache[key] = idx
     return idx
 
 
@@ -178,7 +194,7 @@ def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: b
 
     result = RecallResult(snapshot_id=bundle.snapshot_id)
 
-    if use_vector and settings.embedding_model:
+    if use_vector and settings.embedding_model and not is_overlay(bundle):
         idx = _vector_index(bundle)
         result.vector_used = idx.enabled
         result.vector_note = idx.reason
