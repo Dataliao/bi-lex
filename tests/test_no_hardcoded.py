@@ -43,13 +43,24 @@ def test_no_hardcoded_model_names() -> None:
 
 
 def test_no_hardcoded_credentials() -> None:
-    """口令/密钥必须来自 env。用特征匹配而不是逐个字段名。"""
-    pattern = re.compile(r"(api[_-]?key|password|passwd|secret)\s*=\s*['\"][^'\"]{6,}['\"]", re.IGNORECASE)
+    """口令/密钥必须来自 env。用特征匹配而不是逐个字段名。
+
+    占位符（`"<encrypted-at-rest>"` 这类尖括号文本）不算凭证 —— 否则真凭证
+    会跟占位符一起被这条断言的习惯性豁免掩盖掉。
+    """
+    pattern = re.compile(
+        r"(api[_-]?key|password|passwd|secret)\s*=\s*['\"]([^'\"]{6,})['\"]", re.IGNORECASE
+    )
     offenders: list[str] = []
     for path in _files():
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             if "get_secret_value" in line or "SecretStr" in line:
                 continue
-            if pattern.search(line):
-                offenders.append(f"{path.relative_to(ROOT)}:{lineno}")
+            m = pattern.search(line)
+            if not m:
+                continue
+            value = m.group(2)
+            if value.startswith("<") or value in {"", "changeme"}:
+                continue
+            offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()[:80]}")
     assert not offenders, "疑似硬编码凭证：\n" + "\n".join(offenders)

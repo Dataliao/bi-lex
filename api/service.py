@@ -13,7 +13,7 @@ from db.session import dispose_all, ping_both, system_session
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
-VERSION = "0.1.0-s1"
+VERSION = "0.2.0-s2"
 
 
 def current_snapshot_id() -> int | None:
@@ -43,3 +43,24 @@ def get_health() -> dict[str, Any]:
 def shutdown() -> None:
     """连接池回收。放在这里而不是路由层，是为了让 api/main.py 完全不碰 db。"""
     dispose_all()
+
+
+# --------------------------------------------------------------------------
+# S2 业务入口（路由层只调用这里）
+# --------------------------------------------------------------------------
+def query(question: str) -> dict:
+    from engine.pipeline import answer
+
+    return answer(question).to_dict()
+
+
+def replay(ids: list[str] | None, repeat: int, name: str) -> dict:
+    from engine.replay import replay as run_replay
+
+    return run_replay(ids=ids, repeat=repeat, name=name).to_dict()
+
+
+def traces(limit: int = 20) -> list[dict]:
+    from engine.trace import recent_traces
+
+    return recent_traces(limit)

@@ -1,37 +1,62 @@
-"""HTTP 入口。S1 只提供 `/healthz`，业务路由在后续阶段挂载。
+"""HTTP 入口。
 
 分层：本文件只做协议转换，取数一律走 `api/service.py`。
+S2 提供四条路由：页面、问答、回放、痕迹。
 """
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
-from api.service import VERSION, get_health, shutdown
+from api import service
+from api.schemas import QueryRequest, QueryResponse, ReplayRequest, TraceItem
 from config.settings import settings
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
 
+WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ANN201
-    h = get_health()
-    log.info(
-        "bi-lex 启动 env={} db={} system_db={}",
-        settings.app_env, h["db_identity"], h["db"],
-    )
+    h = service.get_health()
+    log.info("bi-lex 启动 env={} db={} system_db={}", settings.app_env, h["db_identity"], h["db"])
     yield
-    shutdown()
+    service.shutdown()
     log.info("bi-lex 退出")
 
 
-app = FastAPI(title="bi-lex", version=VERSION, lifespan=lifespan)
+app = FastAPI(title="bi-lex", version=service.VERSION, lifespan=lifespan)
 
 
 @app.get("/healthz")
 def healthz() -> dict[str, Any]:
-    return get_health()
+    return service.get_health()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    if WEB_INDEX.exists():
+        return WEB_INDEX.read_text(encoding="utf-8")
+    return "<h1>bi-lex</h1><p>web/index.html 缺失</p>"
+
+
+@app.post("/api/query", response_model=QueryResponse)
+def api_query(payload: QueryRequest) -> dict[str, Any]:
+    return service.query(payload.question)
+
+
+@app.post("/api/replay")
+def api_replay(payload: ReplayRequest) -> dict[str, Any]:
+    return service.replay(payload.ids, payload.repeat, payload.name)
+
+
+@app.get("/api/traces", response_model=list[TraceItem])
+def api_traces(limit: int = 20) -> list[dict[str, Any]]:
+    return service.traces(min(max(limit, 1), 200))

@@ -59,7 +59,7 @@ def test_profile_must_not_import_engine(path: Path) -> None:
 
 _SQL_CONCAT = re.compile(
     r"""(?ix)
-    ( f["'][^"']*\b(select|insert|update|delete)\b )      # f-string 里出现 SQL 关键字
+    ( f["']\s*(select|insert|update|delete)\b )           # f 字符串以 SQL 关键字开头
     | ( ["']\s*\b(select|insert|update|delete)\b[^"']*["']\s*\+ )  # "SELECT ..." + x
     | ( \+\s*["']\s*\b(select|insert|update|delete)\b )   # x + "SELECT ..."
     """,

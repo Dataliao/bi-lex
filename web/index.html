@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>bi-lex · 问数</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6ea; --text: #1b1f24;
+    --muted: #6b7280; --accent: #2563eb; --ok: #15803d; --bad: #b91c1c;
+    --code-bg: #f3f4f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 12px;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  main { max-width: 1080px; margin: 20px auto; padding: 0 16px 60px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px; margin-bottom: 16px;
+  }
+  .row { display: flex; gap: 8px; }
+  input[type=text] {
+    flex: 1; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px;
+    font-size: 14px; outline: none;
+  }
+  input[type=text]:focus { border-color: var(--accent); }
+  button {
+    padding: 10px 18px; border: 0; border-radius: 8px; background: var(--accent);
+    color: #fff; font-size: 14px; cursor: pointer; white-space: nowrap;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  .status { color: var(--muted); font-size: 12px; margin-top: 8px; min-height: 18px; }
+  .tag {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--line); color: var(--muted); margin-right: 6px;
+  }
+  .tag.ok { color: var(--ok); border-color: #bbf7d0; background: #f0fdf4; }
+  .tag.bad { color: var(--bad); border-color: #fecaca; background: #fef2f2; }
+  pre {
+    background: var(--code-bg); border-radius: 8px; padding: 12px; overflow: auto;
+    font: 12.5px/1.55 "Cascadia Code", Consolas, monospace; margin: 8px 0 0;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 13px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+  th { background: #fafbfc; font-weight: 600; color: var(--muted); }
+  .empty { color: var(--muted); font-size: 13px; }
+  h2 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+  .flex-between { display: flex; justify-content: space-between; align-items: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>bi-lex</h1>
+  <span class="meta" id="health">检查服务状态…</span>
+</header>
+
+<main>
+  <div class="card">
+    <div class="row">
+      <input id="q" type="text" placeholder="用中文问一个业务问题，例如：各订单状态下的商品购买件数分别是多少？" />
+      <button id="ask">问数</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+
+  <div class="card" id="result-card" style="display:none">
+    <div class="flex-between">
+      <h2>结果</h2>
+      <span id="tags"></span>
+    </div>
+    <pre id="sql"></pre>
+    <div id="table-wrap"></div>
+  </div>
+
+  <div class="card">
+    <div class="flex-between">
+      <h2>最近痕迹</h2>
+      <button class="ghost" id="refresh">刷新</button>
+    </div>
+    <div id="traces" class="empty">暂无</div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function loadHealth() {
+  try {
+    const r = await fetch('/healthz');
+    const h = await r.json();
+    $('health').textContent =
+      `${h.version} · ${h.db_identity} · 快照 ${h.snapshot_id ?? '无'} · 模型${h.llm_configured ? '已配置' : '未配置'}`;
+  } catch (e) {
+    $('health').textContent = '服务不可达';
+  }
+}
+
+function el(tag, text) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function renderTable(columns, rows) {
+  const wrap = $('table-wrap');
+  wrap.innerHTML = '';
+  if (!rows.length) {
+    wrap.appendChild(el('div', '查询成功但结果为空')).className = 'empty';
+    return;
+  }
+  const t = el('table');
+  const thead = el('thead');
+  const tr = el('tr');
+  columns.forEach((c) => tr.appendChild(el('th', c)));
+  thead.appendChild(tr);
+  t.appendChild(thead);
+  const tb = el('tbody');
+  rows.forEach((row) => {
+    const r = el('tr');
+    row.forEach((v) => r.appendChild(el('td', v === null ? '—' : String(v))));
+    tb.appendChild(r);
+  });
+  t.appendChild(tb);
+  wrap.appendChild(t);
+}
+
+async function ask() {
+  const question = $('q').value.trim();
+  if (!question) return;
+  $('ask').disabled = true;
+  $('status').textContent = '生成中…（首次调用约 10~20 秒）';
+  try {
+    const r = await fetch('/api/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+
+    $('result-card').style.display = 'block';
+    $('sql').textContent = d.sql || '(无 SQL)';
+    const tags = $('tags');
+    tags.innerHTML = '';
+    tags.appendChild(el('span', d.exec_ok ? '执行成功' : '执行失败'))
+      .className = 'tag ' + (d.exec_ok ? 'ok' : 'bad');
+    if (d.error_type && d.error_type !== 'empty_result') {
+      tags.appendChild(el('span', d.error_type)).className = 'tag bad';
+    }
+    tags.appendChild(el('span', `${d.row_count} 行`)).className = 'tag';
+    tags.appendChild(el('span', `${d.latency_ms} ms`)).className = 'tag';
+    tags.appendChild(el('span', `快照 ${d.snapshot_id ?? '-'}`)).className = 'tag';
+    renderTable(d.columns, d.rows);
+    $('status').textContent = d.error_message ? ('错误：' + d.error_message.slice(0, 200)) : '';
+    loadTraces();
+  } catch (e) {
+    $('status').textContent = '请求失败：' + e.message;
+  } finally {
+    $('ask').disabled = false;
+  }
+}
+
+async function loadTraces() {
+  const r = await fetch('/api/traces?limit=8');
+  const list = await r.json();
+  const box = $('traces');
+  box.innerHTML = '';
+  if (!list.length) { box.textContent = '暂无'; return; }
+  box.className = '';
+  const t = el('table');
+  const head = el('tr');
+  ['时间', '问题', '状态', '行数', '耗时', 'SQL'].forEach((h) => head.appendChild(el('th', h)));
+  const thead = el('thead'); thead.appendChild(head); t.appendChild(thead);
+  const tb = el('tbody');
+  list.forEach((x) => {
+    const tr = el('tr');
+    tr.appendChild(el('td', (x.created_at || '').replace('T', ' ').slice(5, 19)));
+    tr.appendChild(el('td', x.question.length > 28 ? x.question.slice(0, 28) + '…' : x.question));
+    const s = el('td', x.exec_ok ? 'OK' : (x.error_type || 'FAIL'));
+    s.style.color = x.exec_ok ? 'var(--ok)' : 'var(--bad)';
+    tr.appendChild(s);
+    tr.appendChild(el('td', x.row_count ?? '-'));
+    tr.appendChild(el('td', (x.latency_ms ?? '-') + ' ms'));
+    const sqlCell = el('td', (x.sql || '').replace(/\s+/g, ' ').slice(0, 60));
+    sqlCell.title = x.sql || '';
+    tr.appendChild(sqlCell);
+    tb.appendChild(tr);
+  });
+  t.appendChild(tb);
+  box.appendChild(t);
+}
+
+$('ask').addEventListener('click', ask);
+$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
+$('refresh').addEventListener('click', loadTraces);
+loadHealth();
+loadTraces();
+</script>
+</body>
+</html>
