@@ -134,6 +134,8 @@ def replay(
 
         if last.error_type == "call_failed":
             verdict = "call_failed"
+        elif last.insufficient or last.error_type == "insufficient":
+            verdict = "needs_clarification"
         elif last.error_type == "guard_failed":
             verdict = "guard_failed"
         elif not last.exec_ok:

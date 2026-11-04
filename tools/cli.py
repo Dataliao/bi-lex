@@ -89,7 +89,12 @@ def _ask(args: argparse.Namespace) -> int:
 
     a = answer(" ".join(args.question))
     print(f"SQL: {a.sql}\n")
-    print(f"执行={a.exec_ok} 错误={a.error_type} 行数={len(a.rows)} 耗时={a.latency_ms}ms")
+    print(
+        f"路径={a.path} 执行={a.exec_ok} 错误={a.error_type} 行数={len(a.rows)} "
+        f"耗时={a.latency_ms}ms 修复={a.repair_count} token={a.token_in}+{a.token_out}"
+    )
+    for r in a.repairs:
+        print(f"  修复[{r['attempt']}] {r['error_type']} → {r['action']}")
     if a.rows:
         print("列：" + " | ".join(a.columns))
         for row in a.rows[:10]:
@@ -109,9 +114,20 @@ def _replay(args: argparse.Namespace) -> int:
 
 
 def _verify(_: argparse.Namespace) -> int:
-    from tools.verify_s2 import main as verify_main
+    from tools.verify_s7 import main as verify_main
 
     return verify_main()
+
+
+def _fix_register(args: argparse.Namespace) -> int:
+    """登记一条"已确认 SQL"（走 candidate，不放行）。S8 的正规入口是变更集。"""
+    from engine.deterministic import register_metric
+
+    entity_id = register_metric(
+        name=args.name, question_pattern=args.question, sql_template=args.sql,
+    )
+    print(f"已登记 metric id={entity_id}（状态 candidate，需要 promote 后才会进快照）")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -144,6 +160,14 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--repeat", type=int, default=1)
     replay.add_argument("--name", default="cli-replay")
     replay.set_defaults(func=_replay)
+
+    fix = sub.add_parser("fixed")
+    fix_sub = fix.add_subparsers(dest="action", required=True)
+    reg = fix_sub.add_parser("register")
+    reg.add_argument("--name", required=True)
+    reg.add_argument("--question", required=True)
+    reg.add_argument("--sql", required=True)
+    reg.set_defaults(func=_fix_register)
 
     sub.add_parser("verify").set_defaults(func=_verify)
     return ap

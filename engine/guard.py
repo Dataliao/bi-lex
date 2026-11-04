@@ -22,7 +22,9 @@ log = get_logger(__name__)
 DIALECT = "mysql"
 FORBIDDEN_KEYWORDS = (
     "into outfile", "into dumpfile", "load_file", "sleep(", "benchmark(",
-    "information_schema", "mysql.", "performance_schema",
+    "information_schema", "mysql.", "performance_schema", "sys.",
+    # 加锁读在只读事务里必被拒，但在这里先拦掉更清楚：它本来就不是"查数"该做的事
+    "for update", "lock in share mode",
 )
 ALLOWED_ROOTS = (exp.Select, exp.Union)
 
@@ -67,6 +69,17 @@ def check(sql: str, allowed_tables: set[str]) -> GuardResult:
             False, sql, "",
             "ORDER BY / GROUP BY 里出现双引号字符串（MySQL 会把 \"x\" 当字符串字面量，排序会静默失效）。"
             "请改用反引号或不加引号。",
+        )
+
+    # 库名限定必须拦：`secret_schema.orders` 的 table.name 也叫 orders，
+    # 只比对 name 会放行 —— 这一条曾真的漏过（攻击样例实测）。
+    qualified = sorted(
+        f"{t.db}.{t.name}" for t in tree.find_all(exp.Table) if t.db
+    )
+    if qualified:
+        return GuardResult(
+            False, sql, "",
+            f"禁止库名限定的表：{qualified}。只能查询当前库的表，且不写库名前缀。",
         )
 
     tables = {t.name for t in tree.find_all(exp.Table) if t.name}

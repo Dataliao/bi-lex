@@ -1,11 +1,14 @@
-"""纵切主链路：问题 → 召回 → 生成 → 守卫 → 执行 → 留痕。
+"""纵切主链路：归一化 → 召回 → (确定性命中 | 生成) → 守卫 → 执行 → 修复 → 留痕。
 
-S2 只求"通"，不求"准"：
-- 修复是桩（`engine/repair.py`）
-- 写回是桩（`engine/writeback.py`）
-- 双路径只实现 generated，deterministic 留到 S7
+S7 让这条链路具备"能管住"的四件事：
+1. **双路径**（D9）：命中已确认 SQL 直接执行，不调模型；未命中才生成。
+2. **可修复**：分五类处理错误，语法/列不存在带反馈重试（上限 `max_repair_attempts`），
+   空结果走白名单换值，超时/无权限直接降级。
+3. **全留痕**：`query_trace` 记结果，`repair_log` 记每个修复动作（含"决定不修"）。
+4. **不静默**：执行失败必须带 `error_type`，绝不返回空结果假装成功（C7）。
 
-但 trace 从第一天就必须完整 —— 少了 trace，后面所有演化都是无源之水。
+deterministic 只认**完全一致**的问题指纹，差一个字就回到生成路径 —— 宁可多花一次调用，
+也不要拿"差不多的问题"的 SQL 去回答。
 """
 
 from __future__ import annotations
@@ -14,17 +17,22 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from engine import guard, repair, writeback
+from config.settings import settings
+from engine import deterministic, guard, repair, writeback
 from engine.context import DictionaryContext, retrieve
 from engine.execute import ExecResult, execute
 from engine.generate import Generation, generate
-from engine.trace import new_trace_id, write_trace
-from lexicon.store import load_snapshot
+from engine.normalize import extract_time_range, normalize_question, question_hash
+from engine.trace import new_trace_id, write_repair, write_trace
+from lexicon.store import SnapshotBundle, load_snapshot
 from llm.client import LLMClient
 from profile.service import get_schema
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
+
+PATH_GENERATED = "generated"
+PATH_DETERMINISTIC = "deterministic"
 
 
 @dataclass
@@ -45,8 +53,11 @@ class Answer:
     hits: list[str] = field(default_factory=list)
     hit_entity_ids: list[int] = field(default_factory=list)
     repair_count: int = 0
-    path: str = "generated"
+    path: str = PATH_GENERATED
     insufficient: bool = False
+    normalized_hash: str = ""
+    prompt_chars: int = 0
+    repairs: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,8 +77,11 @@ class Answer:
             "schema_id": self.schema_id,
             "hits": self.hits,
             "repair_count": self.repair_count,
+            "repairs": self.repairs,
             "path": self.path,
             "insufficient": self.insufficient,
+            "normalized_hash": self.normalized_hash,
+            "prompt_chars": self.prompt_chars,
         }
 
 
@@ -85,64 +99,252 @@ def answer(
     schema = get_schema(schema_id)
     bundle = load_snapshot(lex_snapshot_id)
     ctx = retrieve(question, bundle)
-    client = client or LLMClient()
+    time_range = extract_time_range(question)
 
-    gen: Generation | None = None
-    result = ExecResult(ok=False, error_type="guard_failed")
-    repair_count = 0
-
-    try:
-        gen = generate(question, schema, ctx, client)
-    except Exception as exc:  # noqa: BLE001 调用失败要如实分类，不能当"答错"（C9）
-        latency = int((time.perf_counter() - started) * 1000)
-        log.error("生成失败：{}", exc)
-        ans = Answer(
-            trace_id=trace_id, question=question, sql="", exec_ok=False,
-            error_type="call_failed", error_message=str(exc)[:800], latency_ms=latency,
-            snapshot_id=ctx.snapshot_id, schema_id=schema_id,
-            hits=[it["name"] for it in ctx.terms + ctx.values],
-            hit_entity_ids=[it["id"] for it in ctx.terms + ctx.values],
-        )
-        if persist:
-            _persist(ans)
-        return ans
-
-    answer_sql = gen.sql
-    if not gen.insufficient:
-        checked = guard.check(gen.sql, guard.allowed_tables(schema))
-        if not checked.ok:
-            result = ExecResult(ok=False, error_type="guard_failed", error_message=checked.error)
-            answer_sql = gen.sql
-        else:
-            answer_sql = checked.sql
-            result = execute(checked.sql)
-            decision = repair.decide(question, checked.sql, result, attempt=0)
-            if decision.should_retry:  # S2 桩恒为 False，接口先定住
-                repair_count += 1
-
-    latency = int((time.perf_counter() - started) * 1000)
-    ans = Answer(
-        trace_id=trace_id,
-        question=question,
-        sql=answer_sql,
-        columns=result.columns,
-        rows=result.rows,
-        exec_ok=result.ok,
-        error_type=result.error_type,
-        error_message=result.error_message,
-        latency_ms=latency,
-        token_in=gen.llm.token_in if gen.llm else 0,
-        token_out=gen.llm.token_out if gen.llm else 0,
-        snapshot_id=ctx.snapshot_id,
+    state = _State(
+        trace_id=trace_id, question=question, schema=schema, bundle=bundle, ctx=ctx,
         schema_id=schema_id,
-        hits=[it["name"] for it in ctx.terms + ctx.values],
-        hit_entity_ids=[it["id"] for it in ctx.terms + ctx.values],
-        repair_count=repair_count,
-        insufficient=gen.insufficient,
+    )
+
+    fixed = deterministic.lookup(question, bundle, time_range=time_range)
+    if fixed is not None:
+        state.path = PATH_DETERMINISTIC
+        result = _run_sql(fixed.sql, schema)
+        if result.ok:
+            state.result = result
+            state.sql = fixed.sql
+            return _finish(state, started, persist)
+        # 已确认 SQL 也会因为库结构变更而失效 —— 落痕后回落到生成路径
+        _record(
+            state, attempt=0, error_type=result.error_type or "other",
+            action="fallback_generated", before_sql=fixed.sql, after_sql=None,
+            whitelist_hit=False,
+            detail={"reason": "确定性 SQL 执行失败，回落生成", "metric": fixed.metric_name},
+        )
+        state.path = PATH_GENERATED
+
+    client = client or LLMClient()
+    state.result = ExecResult(ok=False, error_type="call_failed")
+    _generate_with_repair(state, client)
+
+    return _finish(state, started, persist)
+
+
+@dataclass
+class _State:
+    trace_id: str
+    question: str
+    schema: dict[str, Any]
+    bundle: SnapshotBundle | None
+    ctx: DictionaryContext
+    schema_id: int | None
+    sql: str = ""
+    result: ExecResult = field(default_factory=lambda: ExecResult(ok=False, error_type="call_failed"))
+    path: str = PATH_GENERATED
+    insufficient: bool = False
+    error_type: str | None = None
+    token_in: int = 0
+    token_out: int = 0
+    prompt_chars: int = 0
+    repair_count: int = 0
+    repairs: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _generate_with_repair(state: _State, client: LLMClient) -> None:
+    history: list[str] = []
+    attempt = 0
+
+    while True:
+        try:
+            gen = generate(state.question, state.schema, state.ctx, client, history=history)
+        except Exception as exc:  # noqa: BLE001 调用失败要如实分类，不能当"答错"（C9）
+            log.error("生成失败：{}", exc)
+            state.error_type = "call_failed"
+            state.result = ExecResult(
+                ok=False, error_type="call_failed", error_message=str(exc)[:800]
+            )
+            return
+
+        state.prompt_chars = gen.prompt_chars
+        if gen.llm:
+            state.token_in += gen.llm.token_in
+            state.token_out += gen.llm.token_out
+
+        if gen.insufficient:
+            state.sql = ""
+            state.insufficient = True
+            state.error_type = "insufficient"
+            state.result = ExecResult(
+                ok=False, error_type="insufficient",
+                error_message="信息不足，需要澄清：" + gen.raw_text[:200],
+            )
+            _record(
+                state, attempt=attempt, error_type="insufficient", action="clarify",
+                before_sql=None, after_sql=None, whitelist_hit=False,
+                detail={"raw": gen.raw_text[:400]},
+            )
+            return
+
+        checked = guard.check(gen.sql, guard.allowed_tables(state.schema))
+        if not checked.ok:
+            state.sql = gen.sql
+            blocking = _is_safety_block(checked.error or "")
+            state.error_type = "guard_failed"
+            state.result = ExecResult(ok=False, error_type="guard_failed", error_message=checked.error)
+            _record(
+                state, attempt=attempt, error_type="guard_failed",
+                action="blocked" if blocking else "rejected",
+                before_sql=gen.sql, after_sql=None, whitelist_hit=False,
+                detail={"error": checked.error},
+            )
+            # 安全类拦截（写操作/越权表）绝不重试；格式类问题（双引号排序、解析失败）可以给一次反馈
+            if blocking or attempt >= settings.max_repair_attempts:
+                return
+            attempt += 1
+            state.repair_count += 1
+            history = [f"上一轮 SQL 未通过校验：{checked.error}", "请修正后重新输出完整 SQL。"]
+            continue
+
+        state.sql = checked.sql
+        result = execute(checked.sql)
+
+        if result.ok and result.error_type != "empty_result":
+            state.result = result
+            return
+
+        decision = repair.decide(
+            state.question, checked.sql, result, attempt, ctx=state.ctx
+        )
+        state.result = result
+        state.error_type = result.error_type
+
+        if decision.action == "value_swap":
+            swapped = repair.swap_values(
+                checked.sql, bundle=state.bundle, ctx=state.ctx, schema=state.schema
+            )
+            if swapped.changed:
+                checked2 = guard.check(swapped.sql, guard.allowed_tables(state.schema))
+                if checked2.ok:
+                    state.sql = checked2.sql
+                    result2 = execute(checked2.sql)
+                    state.repair_count += 1
+                    _record(
+                        state, attempt=attempt + 1, error_type=result.error_type or "empty_result",
+                        action="value_swap", before_sql=checked.sql, after_sql=checked2.sql,
+                        whitelist_hit=True,
+                        detail={"changes": [c.to_dict() for c in swapped.changes]},
+                    )
+                    if result2.ok and result2.error_type != "empty_result":
+                        state.result = result2
+                        state.error_type = result2.error_type
+                        return
+                    result = result2
+                    state.result = result2
+                    state.error_type = result2.error_type
+                else:
+                    _record(
+                        state, attempt=attempt + 1, error_type="guard_failed",
+                        action="swap_rejected", before_sql=checked.sql,
+                        after_sql=swapped.sql, whitelist_hit=True,
+                        detail={"error": checked2.error},
+                    )
+            else:
+                _record(
+                    state, attempt=attempt, error_type=result.error_type or "empty_result",
+                    action="no_swap", before_sql=checked.sql, after_sql=None,
+                    whitelist_hit=False,
+                    detail={"reason": "无白名单可换的值", "candidates": state.ctx.candidates},
+                )
+            # 换值不重生成：换完还是空，就是真的空
+            return
+
+        if decision.should_retry:
+            attempt += 1
+            state.repair_count += 1
+            _record(
+                state, attempt=attempt, error_type=result.error_type or "other",
+                action="retry", before_sql=checked.sql, after_sql=None,
+                whitelist_hit=False, detail={"feedback": decision.feedback},
+            )
+            history = decision.feedback
+            continue
+
+        _record(
+            state, attempt=attempt, error_type=result.error_type or "other",
+            action="degrade", before_sql=checked.sql, after_sql=None,
+            whitelist_hit=False, detail={"reason": decision.note},
+        )
+        return
+
+
+def _is_safety_block(error: str) -> bool:
+    """安全类拦截：写操作、越权表、禁用函数。这类错误重试只会浪费调用，而且不该被"修正"。"""
+    for marker in ("只允许 SELECT", "禁用关键字", "未授权的表", "必须且只能是", "禁止库名限定"):
+        if marker in error:
+            return True
+    return False
+
+
+def _run_sql(sql: str, schema: dict[str, Any]) -> ExecResult:
+    checked = guard.check(sql, guard.allowed_tables(schema))
+    if not checked.ok:
+        return ExecResult(ok=False, error_type="guard_failed", error_message=checked.error)
+    return execute(checked.sql)
+
+
+def _record(
+    state: _State,
+    *,
+    attempt: int,
+    error_type: str,
+    action: str,
+    before_sql: str | None,
+    after_sql: str | None,
+    whitelist_hit: bool,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    state.repairs.append(
+        {
+            "attempt": attempt, "error_type": error_type, "action": action,
+            "whitelist_hit": whitelist_hit, "detail": detail or {},
+        }
+    )
+    write_repair(
+        trace_id=state.trace_id, attempt=attempt, error_type=error_type, action=action,
+        before_sql=before_sql, after_sql=after_sql, whitelist_hit=whitelist_hit,
+        detail=detail,
+    )
+
+
+def _finish(state: _State, started: float, persist: bool) -> Answer:
+    latency = int((time.perf_counter() - started) * 1000)
+    hits = [it["name"] for it in state.ctx.terms + state.ctx.values]
+    ans = Answer(
+        trace_id=state.trace_id,
+        question=state.question,
+        sql=state.sql,
+        columns=state.result.columns,
+        rows=state.result.rows,
+        exec_ok=state.result.ok,
+        error_type=state.error_type or state.result.error_type,
+        error_message=state.result.error_message,
+        latency_ms=latency,
+        token_in=state.token_in,
+        token_out=state.token_out,
+        snapshot_id=state.ctx.snapshot_id,
+        schema_id=state.schema_id,
+        hits=hits,
+        hit_entity_ids=[it["id"] for it in state.ctx.terms + state.ctx.values],
+        repair_count=state.repair_count,
+        path=state.path,
+        insufficient=state.insufficient,
+        normalized_hash=question_hash(state.question),
+        prompt_chars=state.prompt_chars,
+        repairs=state.repairs,
     )
     if persist:
         _persist(ans)
-    writeback.propose(question, trace_id, {"exec_ok": ans.exec_ok, "error_type": ans.error_type})
+    writeback.propose(state.question, state.trace_id, {"exec_ok": ans.exec_ok, "error_type": ans.error_type})
     return ans
 
 
@@ -161,4 +363,8 @@ def _persist(ans: Answer) -> None:
         token_out=ans.token_out,
         hit_entity_ids=ans.hit_entity_ids or None,
         repair_count=ans.repair_count,
+        normalized_hash=ans.normalized_hash or None,
     )
+
+
+__all__ = ["Answer", "answer", "normalize_question", "question_hash"]

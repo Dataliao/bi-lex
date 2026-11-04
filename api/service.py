@@ -13,7 +13,7 @@ from db.session import dispose_all, ping_both, system_session
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
-VERSION = "0.2.0-s2"
+VERSION = "0.4.0-s7"
 
 
 def current_snapshot_id() -> int | None:

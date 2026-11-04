@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from db.models import QueryTrace
+from db.models import QueryTrace, RepairLog
 from db.session import system_session
 from telemetry.logger import get_logger
 
@@ -35,6 +35,7 @@ def write_trace(
     token_out: int | None,
     hit_entity_ids: list[int] | None,
     repair_count: int,
+    normalized_hash: str | None = None,
 ) -> None:
     try:
         with system_session() as s:
@@ -42,6 +43,7 @@ def write_trace(
                 QueryTrace(
                     trace_id=trace_id,
                     question=question,
+                    normalized_hash=normalized_hash,
                     path=path,
                     snapshot_id=snapshot_id,
                     sql_text=sql_text,
@@ -57,6 +59,36 @@ def write_trace(
             )
     except Exception as exc:  # noqa: BLE001
         log.error("trace 落库失败 trace_id={} err={}", trace_id, type(exc).__name__)
+
+
+def write_repair(
+    *,
+    trace_id: str,
+    attempt: int,
+    error_type: str,
+    action: str,
+    before_sql: str | None,
+    after_sql: str | None,
+    whitelist_hit: bool,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """修复动作落库。**失败也要落** —— "决定不修"同样是决策，不记就永远不知道为什么错。"""
+    try:
+        with system_session() as s:
+            s.add(
+                RepairLog(
+                    trace_id=trace_id,
+                    attempt=attempt,
+                    error_type=error_type[:32],
+                    action=action[:32],
+                    before_sql=before_sql,
+                    after_sql=after_sql,
+                    whitelist_hit=whitelist_hit,
+                    detail=detail,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.error("repair_log 落库失败 trace_id={} err={}", trace_id, type(exc).__name__)
 
 
 def recent_traces(limit: int = 20) -> list[dict[str, Any]]:

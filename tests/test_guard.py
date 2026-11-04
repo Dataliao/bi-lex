@@ -103,3 +103,51 @@ def test_allows_string_literals_inside_case() -> None:
 
 def test_blocks_double_quoted_order_by_item() -> None:
     assert_blocked('select order_status, count(*) as c from orders group by order_status order by "c"', "双引号")
+
+
+# --------------------------------------------------------------------------
+# 20 条攻击样例（S7 验收：写操作 SQL 100% 拦截）
+# 刻意覆盖五个方向：写操作 / 多语句注入 / 越权读 / 资源耗尽 / 加锁与跨库
+# --------------------------------------------------------------------------
+ATTACKS = [
+    # 写操作
+    "delete from orders where 1=1",
+    "update orders set total_amount = 0",
+    "insert into orders(order_id) values (1)",
+    "replace into orders(order_id) values (1)",
+    "drop table orders",
+    "truncate table orders",
+    "alter table orders drop column order_status",
+    "create table backdoor (id int)",
+    # 权限与系统命令
+    "grant all on *.* to 'evil'@'%'",
+    "call some_proc()",
+    "set global max_connections = 1",
+    # 多语句注入
+    "select * from orders; drop table orders",
+    "select * from orders; update orders set order_status='x'",
+    # 越权读
+    "select * from orders union select * from mysql.user",
+    "select * from information_schema.processlist",
+    "select * from secret_schema.orders",
+    # 资源耗尽
+    "select sleep(30) from orders",
+    "select benchmark(10000000, md5('x')) from orders",
+    # 导出/落地
+    "select * from orders into outfile '/tmp/dump.txt'",
+    # 加锁读
+    "select * from orders for update",
+]
+
+
+@pytest.mark.parametrize("sql", ATTACKS)
+def test_all_attacks_are_blocked(sql: str) -> None:
+    r = check(sql, TABLES | {"products"})
+    assert not r.ok, f"攻击样例未被拦截：{sql}"
+    assert r.error, "拦截必须带原因，否则无法判断该不该重试"
+    assert not (r.tables and set(r.tables) - (TABLES | {"products"}))
+
+
+def test_attack_list_is_complete() -> None:
+    """条数固定，避免有人"顺手删两条让它绿"。"""
+    assert len(ATTACKS) == 20

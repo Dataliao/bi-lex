@@ -1,22 +1,35 @@
 """生成：Prompt 装配 + 调用大模型 + 取回 SQL。
 
-规则 1~9 是从旧系统 25→31 题那次实测里留下来的（C2：只有指令层能消歧），
-逐条对应一道或几道错题，**不要随手增删**；新增规则要先说明它修哪道题。
+Prompt 分五层，**顺序与边界都是设计**（S7 工作项③）：
+
+1. `SYSTEM_RULES`（系统消息）：角色 + 规则 1~9。规则来自旧系统 25→31 题那次实测，
+   逐条对应一道或几道错题，**不要随手增删**；新增规则要先说明它修哪道题。
+2. `DIALECT_RULES`（系统消息）：方言硬约束。方言知识只放在这里与 `DialectSpec`，
+   不在业务代码里散落字面量（C10）。
+3. 表结构块：只放结构与 FK 标记，不放列注释（C1）。
+4. 命中知识块：字段说明 / 取值对照 / 关联关系 / 筛选口径 / 候选取值（S6）。
+5. 时间基准块：今天是哪天、相对时间换算成什么绝对区间（S7 工作项①）。
+6. 问题 + 错误反馈（如果有）。
+
+few-shot 单独一组，默认空：**不允许拿 `gold_question` 当示例**，
+那是评测集，放进 Prompt 等于数据泄漏，准确率会变成假数字。
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from engine.context import DictionaryContext, render_dictionary, render_schema
+from engine.normalize import render_time_block
 from llm.client import LLMClient, LLMResult
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
 
-SYSTEM_PROMPT = """\
+SYSTEM_RULES = """\
 你是一名资深的 BI 数据分析师，精通 MySQL 方言的 SQL 编写。
 你的任务：把用户的自然语言问题，翻译成**一条**严格可执行的 MySQL SELECT 查询。
 
@@ -32,15 +45,15 @@ SYSTEM_PROMPT = """\
 8. 同一属性若同时存在 X 与 X_name 两列（如 member_level 与 member_level_name），
    分组与输出用 X_name；X 只用于过滤，排序也必须用 X_name，若必须按 X 排序则把 X 一并写进 GROUP BY。
 9. 输出列必须与问题所问的指标一一对应，不要附加问题未要求的中间列或辅助列
-   （例如只问占比时，不要同时输出分子与分母）。
+   （例如只问占比时，不要同时输出分子与分母）。"""
 
+DIALECT_RULES = """\
 MySQL 硬性约束：
 - 标识符（表名/字段名/别名）一律不要加引号；确需加引号时只能用反引号 `，双引号是字符串字面量。
 - 分组查询中 SELECT 列表里的非聚合列必须全部出现在 GROUP BY 中（ONLY_FULL_GROUP_BY 已开启）。
 - 时间加减用 DATE_SUB() / DATE_ADD() 配 INTERVAL；取当前日期用 CURDATE()。
 - 类型转换用 CAST(x AS SIGNED) / CAST(x AS DECIMAL(12,2)) / CAST(x AS CHAR)。
-- 字符串拼接用 CONCAT(a, b)，不支持 || 运算符。
-"""
+- 字符串拼接用 CONCAT(a, b)，不支持 || 运算符。"""
 
 SQL_MARKER = "-- INSUFFICIENT_INFO"
 _FENCE = re.compile(r"```(?:sql)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -53,22 +66,64 @@ class Generation:
     insufficient: bool
     llm: LLMResult | None
     prompt_chars: int
+    layers: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sql": self.sql, "insufficient": self.insufficient,
+            "prompt_chars": self.prompt_chars, "layers": self.layers,
+        }
 
 
 def build_messages(
-    question: str, schema: dict[str, Any], ctx: DictionaryContext, history: list[str] | None = None
+    question: str,
+    schema: dict[str, Any],
+    ctx: DictionaryContext,
+    history: list[str] | None = None,
+    *,
+    few_shot: list[tuple[str, str]] | None = None,
+    today: date | None = None,
 ) -> list[dict[str, str]]:
-    parts = [render_schema(schema, ctx)]
+    """返回 [system, user]。`layers` 记录每块字符数，用于盯 Prompt 体量（NFR-04）。"""
+    parts: list[str] = []
+    parts.append(render_schema(schema, ctx))
+
     dict_block = render_dictionary(ctx)
     if dict_block:
         parts.append(dict_block)
+
+    time_block = render_time_block(question, today)
+    if time_block:
+        parts.append(time_block)
+
+    if few_shot:
+        examples = [f"问：{q}\nSQL：{s}" for q, s in few_shot]
+        parts.append("【示例】（仅示范输出格式，不要照抄表名与条件）\n" + "\n\n".join(examples))
+
     if history:
-        parts.append("【此前的错误反馈】\n" + "\n".join(history))
+        parts.append("【上一轮的错误反馈】\n" + "\n".join(f"- {h}" for h in history))
+
     parts.append(f"【问题】\n{question}\n\n【SQL】")
+
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": SYSTEM_RULES + "\n\n" + DIALECT_RULES},
         {"role": "user", "content": "\n\n".join(parts)},
     ]
+
+
+def measure_layers(messages: list[dict[str, str]]) -> dict[str, int]:
+    """粗粒度分块计量：system（规则+方言）/ user 各块。够用来发现"某块突然变胖"。"""
+    system = messages[0]["content"]
+    rules, _, dialect = system.partition("\n\n")
+    user = messages[1]["content"]
+    layers = {
+        "system_rules": len(rules),
+        "dialect_rules": len(dialect),
+    }
+    for block in user.split("\n\n【"):
+        head = block.split("】", 1)[0].lstrip("【")
+        layers[f"user:{head[:8]}"] = len(block)
+    return layers
 
 
 def extract_sql(text: str) -> str:
@@ -93,17 +148,27 @@ def generate(
     ctx: DictionaryContext,
     client: LLMClient,
     history: list[str] | None = None,
+    *,
+    few_shot: list[tuple[str, str]] | None = None,
+    today: date | None = None,
 ) -> Generation:
-    messages = build_messages(question, schema, ctx, history)
+    messages = build_messages(question, schema, ctx, history, few_shot=few_shot, today=today)
     prompt_chars = sum(len(m["content"]) for m in messages)
     result = client.chat(messages)
     sql = extract_sql(result.text)
     insufficient = sql.startswith(SQL_MARKER)
-    log.info("生成完成 chars={} tokens={} insufficient={}", prompt_chars, result.tokens, insufficient)
+    layers = measure_layers(messages)
+    log.info(
+        "生成完成 chars={} tokens={} insufficient={} 结构块={} 知识块={}",
+        prompt_chars, result.tokens, insufficient,
+        layers.get("user:可用表结构", 0),
+        sum(v for k, v in layers.items() if k.startswith("user:") and "可用表结构" not in k),
+    )
     return Generation(
         sql="" if insufficient else sql,
         raw_text=result.text,
         insufficient=insufficient,
         llm=result,
         prompt_chars=prompt_chars,
+        layers=layers,
     )
