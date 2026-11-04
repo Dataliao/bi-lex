@@ -1,0 +1,254 @@
+{
+  "db": "business_v2",
+  "dialect": "mysql",
+  "source": "docs/business_数据分析与测试题目集.md",
+  "note": "11 表 / 29,920 行的 business 完善版数据集。金标准 SQL 全部实测可执行、结果非空、末位无并列；expect_rows 为实测行数，供离线自检使用。题集共 34 道：源文档「方向五」标题写 9 题，但正文只有 E01~E08 共 8 道，按正文为准。",
+  "dims_schema": {
+    "query_type": ["聚合统计", "TopN", "占比计算", "计数", "时间序列"],
+    "aggregation": ["SUM", "COUNT", "COUNT_DISTINCT", "AVG", "多聚合", "条件聚合"],
+    "join": ["单表", "两表", "三表", "四表", "自关联"],
+    "filter": ["无", "HAVING", "标量子查询", "相关子查询", "条件表达式"],
+    "time": ["无", "按年", "按月", "按季度"],
+    "group_order": ["无分组", "单维分组", "多维分组", "分组+排序", "多维分组+排序", "分组+排序+LIMIT"]
+  },
+  "questions": [
+    {
+      "id": "A01",
+      "question": "各订单状态下的商品购买件数分别是多少？请按件数从高到低排列。",
+      "sql": "SELECT o.order_status AS 订单状态, SUM(i.quantity) AS 购买件数 FROM order_items i JOIN orders o ON o.order_id = i.order_id GROUP BY o.order_status ORDER BY 购买件数 DESC",
+      "expect_rows": 6,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "A02",
+      "question": "每个商品品类（二级分类）的销量（件数）分别是多少？",
+      "sql": "SELECT c.name AS 二级分类, SUM(i.quantity) AS 销量 FROM order_items i JOIN categories c ON c.category_id = i.category_id GROUP BY c.name",
+      "expect_rows": 41,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "两表", "filter": "无", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "A03",
+      "question": "各会员等级客户一共下了多少笔订单？请按订单数降序排列。",
+      "sql": "SELECT c.member_level_name AS 会员等级, COUNT(*) AS 订单数 FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.member_level_name ORDER BY 订单数 DESC",
+      "expect_rows": 4,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "A04",
+      "question": "各销售渠道的订单数和购买件数分别是多少？请按订单数降序排列。",
+      "sql": "SELECT o.channel AS 渠道, COUNT(DISTINCT o.order_id) AS 订单数, SUM(i.quantity) AS 购买件数 FROM orders o JOIN order_items i ON i.order_id = o.order_id GROUP BY o.channel ORDER BY 订单数 DESC",
+      "expect_rows": 6,
+      "dims": {"query_type": "聚合统计", "aggregation": "多聚合", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "A05",
+      "question": "各销售渠道的支付金额合计是多少元？请按金额降序排列。",
+      "sql": "SELECT o.channel AS 渠道, ROUND(SUM(p.amount), 2) AS 支付金额合计 FROM orders o JOIN payments p ON p.order_id = o.order_id GROUP BY o.channel ORDER BY 支付金额合计 DESC",
+      "expect_rows": 6,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "A06",
+      "question": "下单数量最多的 15 位客户，请给出客户姓名和订单数。",
+      "sql": "SELECT c.customer_name AS 客户, COUNT(*) AS 订单数 FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.customer_name ORDER BY 订单数 DESC LIMIT 15",
+      "expect_rows": 15,
+      "dims": {"query_type": "TopN", "aggregation": "COUNT", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "B01",
+      "question": "每个区域的商品销售额分别是多少元？请按销售额从高到低排列。",
+      "sql": "SELECT c.region AS 区域, ROUND(SUM(i.subtotal), 2) AS 销售额 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.region ORDER BY 销售额 DESC",
+      "expect_rows": 7,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "三表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "B02",
+      "question": "每个二级商品分类涉及多少个订单（去重统计）？",
+      "sql": "SELECT c.name AS 二级分类, COUNT(DISTINCT o.order_id) AS 订单数 FROM order_items i JOIN categories c ON c.category_id = i.category_id JOIN orders o ON o.order_id = i.order_id GROUP BY c.name",
+      "expect_rows": 41,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT_DISTINCT", "join": "三表", "filter": "无", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "B03",
+      "question": "各会员等级客户的购买件数分别是多少？请按件数降序排列。",
+      "sql": "SELECT c.member_level_name AS 会员等级, SUM(i.quantity) AS 购买件数 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.member_level_name ORDER BY 购买件数 DESC",
+      "expect_rows": 4,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "三表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "B04",
+      "question": "各销售渠道下每个二级分类的销售额分别是多少？请按渠道和销售额排列。",
+      "sql": "SELECT o.channel AS 渠道, c.name AS 二级分类, ROUND(SUM(i.subtotal), 2) AS 销售额 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN categories c ON c.category_id = i.category_id GROUP BY o.channel, c.name ORDER BY o.channel, 销售额 DESC",
+      "expect_rows": 246,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "三表", "filter": "无", "time": "无", "group_order": "多维分组+排序"}
+    },
+    {
+      "id": "B05",
+      "question": "每个区域各二级分类的购买件数分别是多少？",
+      "sql": "SELECT c.region AS 区域, cat.name AS 二级分类, SUM(i.quantity) AS 件数 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN customers c ON c.customer_id = o.customer_id JOIN categories cat ON cat.category_id = i.category_id GROUP BY c.region, cat.name",
+      "expect_rows": 286,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "四表", "filter": "无", "time": "无", "group_order": "多维分组"}
+    },
+    {
+      "id": "B06",
+      "question": "各会员等级客户购买的商品一共涉及多少个不同品牌（去重统计）？",
+      "sql": "SELECT c.member_level_name AS 会员等级, COUNT(DISTINCT p.brand_id) AS 品牌数 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN customers c ON c.customer_id = o.customer_id JOIN products p ON p.product_id = i.product_id GROUP BY c.member_level_name",
+      "expect_rows": 4,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT_DISTINCT", "join": "四表", "filter": "无", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "B07",
+      "question": "各个一级商品分类的销售额分别是多少元？请按销售额从高到低排列（分类表是两级的，注意一级与二级的关系）。",
+      "sql": "SELECT pc.name AS 一级分类, ROUND(SUM(i.subtotal), 2) AS 销售额 FROM order_items i JOIN categories c ON c.category_id = i.category_id JOIN categories pc ON pc.category_id = c.parent_id GROUP BY pc.name ORDER BY 销售额 DESC",
+      "expect_rows": 10,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "自关联", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "B08",
+      "question": "各渠道下每个品牌的商品销售额分别是多少元？请按销售额降序排列。",
+      "sql": "SELECT o.channel AS 渠道, b.name AS 品牌, ROUND(SUM(i.subtotal), 2) AS 销售额 FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN products p ON p.product_id = i.product_id JOIN brands b ON b.brand_id = p.brand_id GROUP BY o.channel, b.name ORDER BY 销售额 DESC",
+      "expect_rows": 299,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "四表", "filter": "无", "time": "无", "group_order": "多维分组+排序"}
+    },
+    {
+      "id": "C01",
+      "question": "按订单状态和销售渠道两个维度统计，各有多少笔订单？",
+      "sql": "SELECT order_status AS 订单状态, channel AS 渠道, COUNT(*) AS 订单数 FROM orders GROUP BY order_status, channel",
+      "expect_rows": 33,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT", "join": "单表", "filter": "无", "time": "无", "group_order": "多维分组"}
+    },
+    {
+      "id": "C02",
+      "question": "各订单状态分别有多少笔订单、订单金额合计是多少元？",
+      "sql": "SELECT order_status AS 订单状态, COUNT(*) AS 订单数, ROUND(SUM(total_amount), 2) AS 订单金额合计 FROM orders GROUP BY order_status",
+      "expect_rows": 6,
+      "dims": {"query_type": "聚合统计", "aggregation": "多聚合", "join": "单表", "filter": "无", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "C03",
+      "question": "每年新注册的客户有多少人？请按年份从早到晚排列。",
+      "sql": "SELECT YEAR(register_at) AS 年份, COUNT(*) AS 客户数 FROM customers GROUP BY 年份 ORDER BY 年份",
+      "expect_rows": 3,
+      "dims": {"query_type": "时间序列", "aggregation": "COUNT", "join": "单表", "filter": "无", "time": "按年", "group_order": "分组+排序"}
+    },
+    {
+      "id": "C04",
+      "question": "商品分为在售和已下架两组，各有多少个商品？请分别用“在售”“已下架”标注。",
+      "sql": "SELECT CASE WHEN is_active = 1 THEN '在售' ELSE '已下架' END AS 状态, COUNT(*) AS 商品数 FROM products GROUP BY 状态",
+      "expect_rows": 2,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT", "join": "单表", "filter": "条件表达式", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "C05",
+      "question": "每个会员等级在各区域分别有多少位客户？",
+      "sql": "SELECT member_level_name AS 会员等级, region AS 区域, COUNT(*) AS 客户数 FROM customers GROUP BY member_level_name, region",
+      "expect_rows": 21,
+      "dims": {"query_type": "聚合统计", "aggregation": "COUNT", "join": "单表", "filter": "无", "time": "无", "group_order": "多维分组"}
+    },
+    {
+      "id": "C06",
+      "question": "各二级分类的商品数量和平均标价分别是多少？请按平均标价降序排列。",
+      "sql": "SELECT c.name AS 二级分类, COUNT(*) AS 商品数, ROUND(AVG(p.price), 2) AS 平均标价 FROM products p JOIN categories c ON c.category_id = p.category_id GROUP BY c.name ORDER BY 平均标价 DESC",
+      "expect_rows": 41,
+      "dims": {"query_type": "聚合统计", "aggregation": "多聚合", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "D01",
+      "question": "销售额最高的 5 个二级商品分类，请给出分类名称和销售额。",
+      "sql": "SELECT c.name AS 二级分类, ROUND(SUM(i.subtotal), 2) AS 销售额 FROM order_items i JOIN categories c ON c.category_id = i.category_id GROUP BY c.category_id, c.name ORDER BY 销售额 DESC LIMIT 5",
+      "expect_rows": 5,
+      "dims": {"query_type": "TopN", "aggregation": "SUM", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "D02",
+      "question": "客户数量最多的 5 个城市，分别有多少位客户？",
+      "sql": "SELECT city AS 城市, COUNT(*) AS 客户数 FROM customers GROUP BY city ORDER BY 客户数 DESC LIMIT 5",
+      "expect_rows": 5,
+      "dims": {"query_type": "TopN", "aggregation": "COUNT", "join": "单表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "D03",
+      "question": "平均订单金额最高的 5 位客户，请给出客户姓名和平均订单金额。",
+      "sql": "SELECT c.customer_name AS 客户, ROUND(AVG(o.total_amount), 2) AS 平均订单金额 FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.customer_name ORDER BY 平均订单金额 DESC LIMIT 5",
+      "expect_rows": 5,
+      "dims": {"query_type": "TopN", "aggregation": "AVG", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "D04",
+      "question": "销量最高的 10 个商品，请给出商品名称和销量（件数）。",
+      "sql": "SELECT p.product_name AS 商品, SUM(i.quantity) AS 销量 FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.product_id, p.product_name ORDER BY 销量 DESC LIMIT 10",
+      "expect_rows": 10,
+      "dims": {"query_type": "TopN", "aggregation": "SUM", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "D05",
+      "question": "订单数量最少的 3 个销售渠道，分别是多少笔订单？",
+      "sql": "SELECT channel AS 渠道, COUNT(*) AS 订单数 FROM orders GROUP BY channel ORDER BY 订单数 ASC LIMIT 3",
+      "expect_rows": 3,
+      "dims": {"query_type": "TopN", "aggregation": "COUNT", "join": "单表", "filter": "无", "time": "无", "group_order": "分组+排序+LIMIT"}
+    },
+    {
+      "id": "D06",
+      "question": "订单金额合计超过 20000 元的客户有哪些？请给出客户姓名和订单金额合计。",
+      "sql": "SELECT c.customer_name AS 客户, ROUND(SUM(o.total_amount), 2) AS 订单金额合计 FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.customer_name HAVING SUM(o.total_amount) > 20000 ORDER BY 订单金额合计 DESC",
+      "expect_rows": 17,
+      "dims": {"query_type": "聚合统计", "aggregation": "SUM", "join": "两表", "filter": "HAVING", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "E01",
+      "question": "状态为已完成的订单，其订单金额合计占全部订单金额的百分之多少？请用百分数表示并保留两位小数。",
+      "sql": "SELECT ROUND(SUM(CASE WHEN order_status = '已完成' THEN total_amount ELSE 0 END) * 100.0 / SUM(total_amount), 2) AS 占比 FROM orders",
+      "expect_rows": 1,
+      "dims": {"query_type": "占比计算", "aggregation": "条件聚合", "join": "单表", "filter": "条件表达式", "time": "无", "group_order": "无分组"}
+    },
+    {
+      "id": "E02",
+      "question": "每个月的订单数量和订单金额合计分别是多少？请按月份从早到晚排列，月份格式为 YYYY-MM。",
+      "sql": "SELECT DATE_FORMAT(order_time, '%Y-%m') AS 月份, COUNT(*) AS 订单数, ROUND(SUM(total_amount), 2) AS 订单金额合计 FROM orders GROUP BY 月份 ORDER BY 月份",
+      "expect_rows": 22,
+      "dims": {"query_type": "时间序列", "aggregation": "多聚合", "join": "单表", "filter": "无", "time": "按月", "group_order": "分组+排序"}
+    },
+    {
+      "id": "E03",
+      "question": "订单金额高于全部订单平均订单金额的订单一共有多少笔？",
+      "sql": "SELECT COUNT(*) AS 订单数 FROM orders WHERE total_amount > (SELECT AVG(total_amount) FROM orders)",
+      "expect_rows": 1,
+      "dims": {"query_type": "计数", "aggregation": "COUNT", "join": "单表", "filter": "标量子查询", "time": "无", "group_order": "无分组"}
+    },
+    {
+      "id": "E04",
+      "question": "标价高于其所属二级分类平均标价的商品有多少个？",
+      "sql": "SELECT COUNT(*) AS 商品数 FROM products p WHERE p.price > (SELECT AVG(p2.price) FROM products p2 WHERE p2.category_id = p.category_id)",
+      "expect_rows": 1,
+      "dims": {"query_type": "计数", "aggregation": "COUNT", "join": "单表", "filter": "相关子查询", "time": "无", "group_order": "无分组"}
+    },
+    {
+      "id": "E05",
+      "question": "各销售渠道的订单金额，分别占全站订单金额的百分之多少？请用百分数表示并保留两位小数。",
+      "sql": "SELECT channel AS 渠道, ROUND(SUM(total_amount) * 100.0 / (SELECT SUM(total_amount) FROM orders), 2) AS 占比 FROM orders GROUP BY channel",
+      "expect_rows": 6,
+      "dims": {"query_type": "占比计算", "aggregation": "SUM", "join": "单表", "filter": "标量子查询", "time": "无", "group_order": "单维分组"}
+    },
+    {
+      "id": "E06",
+      "question": "各会员等级客户的人均订单数是多少？请按人均订单数降序排列，保留两位小数。",
+      "sql": "SELECT c.member_level_name AS 会员等级, ROUND(COUNT(*) / COUNT(DISTINCT c.customer_id), 2) AS 人均订单数 FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.member_level_name ORDER BY 人均订单数 DESC",
+      "expect_rows": 4,
+      "dims": {"query_type": "聚合统计", "aggregation": "多聚合", "join": "两表", "filter": "无", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "E07",
+      "question": "各一级商品分类的销售额，分别占全站销售额的百分之多少？请用百分数表示并保留两位小数，按占比降序排列。",
+      "sql": "SELECT pc.name AS 一级分类, ROUND(SUM(i.subtotal) * 100.0 / (SELECT SUM(subtotal) FROM order_items), 2) AS 占比 FROM order_items i JOIN categories c ON c.category_id = i.category_id JOIN categories pc ON pc.category_id = c.parent_id GROUP BY pc.name ORDER BY 占比 DESC",
+      "expect_rows": 10,
+      "dims": {"query_type": "占比计算", "aggregation": "SUM", "join": "自关联", "filter": "标量子查询", "time": "无", "group_order": "分组+排序"}
+    },
+    {
+      "id": "E08",
+      "question": "每个季度的订单数量和订单金额合计分别是多少？请按季度从早到晚排列，季度格式为 2026Q1。",
+      "sql": "SELECT CONCAT(YEAR(order_time), 'Q', QUARTER(order_time)) AS 季度, COUNT(*) AS 订单数, ROUND(SUM(total_amount), 2) AS 订单金额合计 FROM orders GROUP BY 季度 ORDER BY 季度",
+      "expect_rows": 8,
+      "dims": {"query_type": "时间序列", "aggregation": "多聚合", "join": "单表", "filter": "无", "time": "按季度", "group_order": "分组+排序"}
+    }
+  ]
+}

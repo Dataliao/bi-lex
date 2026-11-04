@@ -1,0 +1,45 @@
+"""健康检查的取数逻辑。
+
+路由层（`api/main.py`）只做协议转换，不直接碰数据库 —— 这是分层测试要守的边界。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from config.settings import settings
+from db.models import LexPointer
+from db.session import dispose_all, ping_both, system_session
+from telemetry.logger import get_logger
+
+log = get_logger(__name__)
+VERSION = "0.1.0-s1"
+
+
+def current_snapshot_id() -> int | None:
+    """表还没建、库还没连上都不能拖垮健康检查 —— 返回 None 即可。"""
+    try:
+        with system_session() as s:
+            ptr = s.get(LexPointer, 1)
+            return ptr.current_snapshot_id if ptr else None
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取快照指针失败（表可能尚未创建）：{}", type(exc).__name__)
+        return None
+
+
+def get_health() -> dict[str, Any]:
+    db_status = ping_both()
+    return {
+        "status": "ok" if all(v == "ok" for v in db_status.values()) else "degraded",
+        "version": VERSION,
+        "env": settings.app_env,
+        "db": db_status,
+        "db_identity": settings.db_identity(),
+        "llm_configured": bool(settings.llm_api_key.get_secret_value() and settings.llm_model),
+        "snapshot_id": current_snapshot_id(),
+    }
+
+
+def shutdown() -> None:
+    """连接池回收。放在这里而不是路由层，是为了让 api/main.py 完全不碰 db。"""
+    dispose_all()

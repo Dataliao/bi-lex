@@ -1,0 +1,1 @@
+{"timestamp":"2026-10-18T11:13:33+00:00","model":"qwen3.8-max-0902","transport":"openai","scenario":"sql_gen","temperature":0.0,"max_tokens":2048,"usage":{"prompt_tokens":1738,"completion_tokens":3872,"total_tokens":5610,"reasoning_tokens":3712,"cached_tokens":0,"calls":1,"usage_missing_calls":0}}

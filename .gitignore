@@ -1,0 +1,23 @@
+# ---- 本地配置与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# ---- 运行时产物 ----
+data/logs/
+data/vector/
+data/tmp/
+*.log
+
+# ---- 编辑器 ----
+.idea/
+.vscode/

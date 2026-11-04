@@ -1,0 +1,173 @@
+{
+  "overall": {
+    "total": 1,
+    "correct": 1,
+    "accuracy": 100.0,
+    "sql_usable_rate": 100.0,
+    "exec_success_rate": 100.0,
+    "verdicts": {
+      "结果正确": 1
+    },
+    "raw_verdicts": {
+      "correct": 1,
+      "no_sql": 0,
+      "invalid_sql": 0,
+      "exec_error": 0,
+      "wrong_result": 0
+    }
+  },
+  "by_dimension": {
+    "query_type": {
+      "占比计算": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    },
+    "aggregation": {
+      "SUM": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    },
+    "join": {
+      "自关联": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    },
+    "filter": {
+      "标量子查询": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    },
+    "time": {
+      "无": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    },
+    "group_order": {
+      "分组+排序": {
+        "total": 1,
+        "correct": 1,
+        "accuracy": 100.0,
+        "sql_usable_rate": 100.0,
+        "exec_success_rate": 100.0,
+        "verdicts": {
+          "结果正确": 1
+        },
+        "raw_verdicts": {
+          "correct": 1,
+          "no_sql": 0,
+          "invalid_sql": 0,
+          "exec_error": 0,
+          "wrong_result": 0
+        }
+      }
+    }
+  },
+  "recall": {
+    "scored": 1,
+    "avg_table_recall": 100.0,
+    "full_recall": 1,
+    "full_recall_rate": 100.0,
+    "fallback": 1,
+    "fallback_rate": 100.0,
+    "missing_top": []
+  },
+  "cost": {
+    "total_tokens": 5610,
+    "prompt_tokens": 1738,
+    "completion_tokens": 3872,
+    "llm_calls": 1,
+    "avg_tokens_per_question": 5610.0,
+    "usage_missing_calls": 0,
+    "total_wall_seconds": 101.81,
+    "avg_wall_seconds": 101.81,
+    "stage_seconds": {
+      "generate": 101.65,
+      "execute": 0.05,
+      "recall": 0.0
+    }
+  },
+  "by_batch": [
+    {
+      "batch": 1,
+      "questions": 1,
+      "total_tokens": 5610,
+      "prompt_tokens": 1738,
+      "completion_tokens": 3872,
+      "calls": 1,
+      "wall_seconds": 101.81,
+      "correct": 1,
+      "first_started_at": "2026-10-18T11:11:51+00:00",
+      "last_finished_at": "2026-10-18T11:13:33+00:00"
+    }
+  ]
+}

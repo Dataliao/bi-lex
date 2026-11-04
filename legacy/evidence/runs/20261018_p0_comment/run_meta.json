@@ -1,0 +1,19 @@
+{
+  "run_dir": "data\\eval\\runs\\20261018_p0_comment",
+  "questions": 5,
+  "last_run_ids": [
+    "B03",
+    "B06",
+    "C05",
+    "E06",
+    "E07"
+  ],
+  "model": "qwen3.8-27b",
+  "transport": "auto",
+  "dialect": "mysql",
+  "business_db_uri": "mysql://root:***@127.0.0.1:3306/business_v2",
+  "db": "business_v2",
+  "knowledge_active": 138,
+  "daac_terms": 182,
+  "finished_at": "2026-10-18T13:35:04"
+}

@@ -1,0 +1,22 @@
+{
+  "黑卡会员": {
+    "canonical": "铂金会员",
+    "entity": null,
+    "source_question": "V01"
+  },
+  "江浙沪": {
+    "canonical": "华东",
+    "entity": null,
+    "source_question": "V02"
+  },
+  "自营站": {
+    "canonical": "品牌官网",
+    "entity": null,
+    "source_question": "V03"
+  },
+  "已妥投": {
+    "canonical": "已完成",
+    "entity": null,
+    "source_question": "V04"
+  }
+}

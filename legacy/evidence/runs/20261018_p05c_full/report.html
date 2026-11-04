@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>bi-nl2sql 准确性评测报告</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background:#f6f8fa; color:#1f2328; margin:0; padding:32px 20px; line-height:1.6; }
+  .wrap { max-width:1180px; margin:0 auto; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  h2 { font-size:17px; margin:34px 0 12px; padding-left:10px; border-left:4px solid #4c6ef5; }
+  .sub { color:#6b7280; font-size:13px; margin-bottom:22px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; }
+  .card { background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:16px 18px; }
+  .card .label { font-size:12px; color:#6b7280; letter-spacing:.4px; }
+  .card .value { font-size:26px; font-weight:650; margin-top:6px; }
+  .card .hint { font-size:12px; color:#9ca3af; margin-top:2px; }
+  .vstats { display:flex; gap:10px; flex-wrap:wrap; margin-top:14px; }
+  .vcard { background:#fff; border:1px solid #e5e7eb; border-radius:8px; padding:10px 16px; text-align:center; min-width:96px; }
+  .vnum { font-size:20px; font-weight:600; }
+  .vlabel { font-size:12px; color:#6b7280; }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid #e5e7eb;
+           border-radius:10px; overflow:hidden; font-size:13.5px; }
+  th, td { padding:9px 12px; text-align:left; border-bottom:1px solid #f0f1f3; }
+  th { background:#fafbfc; font-weight:600; color:#374151; font-size:12.5px; }
+  tr:last-child td { border-bottom:none; }
+  td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+  td.k { font-weight:600; }
+  tr.dimhead td { background:#f3f5f9; font-weight:650; color:#374151; }
+  .q { max-width:420px; }
+  .reason { color:#6b7280; font-size:12.5px; max-width:420px; }
+  .ts { color:#9ca3af; font-size:12px; }
+  .badge { padding:2px 9px; border-radius:20px; font-size:12px; white-space:nowrap; }
+  .b-wrong_result { background:#fff5f5; color:#c92a2a; border:1px solid #ffc9c9; }
+  .b-exec_error { background:#fff4e6; color:#d9480f; border:1px solid #ffd8a8; }
+  .b-invalid_sql { background:#f3f0ff; color:#6741d9; border:1px solid #d0bfff; }
+  .b-no_sql { background:#f1f3f5; color:#495057; border:1px solid #dee2e6; }
+  pre { background:#f8f9fb; border:1px solid #eceef1; border-radius:8px; padding:12px;
+         overflow:auto; font-size:12.5px; line-height:1.5; }
+  .note { background:#fff; border:1px solid #e5e7eb; border-left:4px solid #4c6ef5;
+           border-radius:8px; padding:14px 18px; font-size:13.5px; }
+  .note ul { margin:8px 0 0; padding-left:20px; }
+  code { background:#f1f3f5; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+  .kv { font-size:13px; color:#4b5563; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>bi-nl2sql 准确性评测报告</h1>
+  <div class="sub">
+    业务库 <code>business_v2（MySQL）</code>&nbsp;·&nbsp;
+    题目 34 道，覆盖 6 个维度&nbsp;·&nbsp;
+    模型 <code>qwen3.8-27b</code>&nbsp;·&nbsp;
+    生成时间 2026-10-18 18:23:07
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="label">端到端准确率</div>
+      <div class="value" style="color:#2f9e44">91.18%</div>
+      <div class="hint">31 / 34 题结果完全正确</div></div>
+    <div class="card"><div class="label">SQL 产出率</div>
+      <div class="value">100.0%</div>
+      <div class="hint">通过安全校验的比例</div></div>
+    <div class="card"><div class="label">执行成功率</div>
+      <div class="value">100.0%</div>
+      <div class="hint">SQL 能在业务库跑通</div></div>
+    <div class="card"><div class="label">token 总消耗</div>
+      <div class="value">111,462</div>
+      <div class="hint">平均 3,278 / 题</div></div>
+    <div class="card"><div class="label">总耗时</div>
+      <div class="value">1191s</div>
+      <div class="hint">平均 35.03s / 题</div></div>
+    <div class="card"><div class="label">表级召回（覆盖率）</div><div class="value" style="color:#2f9e44">100.0%</div><div class="hint">34/34 题表集全覆盖 · 零命中兜底 6 题 · 最常缺 无</div></div>
+  </div>
+
+  <div class="vstats"><div class='vcard'><div class='vnum'>31</div><div class='vlabel'>结果正确</div></div><div class='vcard'><div class='vnum'>3</div><div class='vlabel'>结果不符</div></div></div>
+
+  <h2>一、按维度汇总准确率</h2>
+  <table>
+    <thead><tr><th>维度取值</th><th class="n">题量</th><th class="n">正确</th><th>准确率</th></tr></thead>
+    <tbody><tr class="dimhead"><td colspan="4">查询类型</td></tr><tr><td class='k'>聚合统计</td><td class='n'>20</td><td class='n'>18</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:90.0%"></div></div> <b style='color:#2f9e44'>90.0%</b></td></tr><tr><td class='k'>TopN</td><td class='n'>6</td><td class='n'>6</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>时间序列</td><td class='n'>3</td><td class='n'>3</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>占比计算</td><td class='n'>3</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#e03131;height:10px;width:66.67%"></div></div> <b style='color:#e03131'>66.67%</b></td></tr><tr><td class='k'>计数</td><td class='n'>2</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr class="dimhead"><td colspan="4">聚合方式</td></tr><tr><td class='k'>SUM</td><td class='n'>14</td><td class='n'>12</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:85.71%"></div></div> <b style='color:#2f9e44'>85.71%</b></td></tr><tr><td class='k'>COUNT</td><td class='n'>10</td><td class='n'>10</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>多聚合</td><td class='n'>6</td><td class='n'>5</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#f59f00;height:10px;width:83.33%"></div></div> <b style='color:#f59f00'>83.33%</b></td></tr><tr><td class='k'>COUNT_DISTINCT</td><td class='n'>2</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>AVG</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>条件聚合</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr class="dimhead"><td colspan="4">多表关联</td></tr><tr><td class='k'>单表</td><td class='n'>13</td><td class='n'>13</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>两表</td><td class='n'>12</td><td class='n'>10</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#f59f00;height:10px;width:83.33%"></div></div> <b style='color:#f59f00'>83.33%</b></td></tr><tr><td class='k'>三表</td><td class='n'>4</td><td class='n'>4</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>四表</td><td class='n'>3</td><td class='n'>3</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>自关联</td><td class='n'>2</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#e03131;height:10px;width:50.0%"></div></div> <b style='color:#e03131'>50.0%</b></td></tr><tr class="dimhead"><td colspan="4">过滤条件</td></tr><tr><td class='k'>无</td><td class='n'>27</td><td class='n'>26</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:96.3%"></div></div> <b style='color:#2f9e44'>96.3%</b></td></tr><tr><td class='k'>标量子查询</td><td class='n'>3</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#e03131;height:10px;width:66.67%"></div></div> <b style='color:#e03131'>66.67%</b></td></tr><tr><td class='k'>条件表达式</td><td class='n'>2</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>HAVING</td><td class='n'>1</td><td class='n'>0</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#e03131;height:10px;width:2.0%"></div></div> <b style='color:#e03131'>0.0%</b></td></tr><tr><td class='k'>相关子查询</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr class="dimhead"><td colspan="4">时间范围</td></tr><tr><td class='k'>无</td><td class='n'>31</td><td class='n'>28</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:90.32%"></div></div> <b style='color:#2f9e44'>90.32%</b></td></tr><tr><td class='k'>按年</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>按月</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>按季度</td><td class='n'>1</td><td class='n'>1</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr class="dimhead"><td colspan="4">排序与分组</td></tr><tr><td class='k'>分组+排序</td><td class='n'>14</td><td class='n'>11</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#f59f00;height:10px;width:78.57%"></div></div> <b style='color:#f59f00'>78.57%</b></td></tr><tr><td class='k'>单维分组</td><td class='n'>6</td><td class='n'>6</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>分组+排序+LIMIT</td><td class='n'>6</td><td class='n'>6</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>多维分组</td><td class='n'>3</td><td class='n'>3</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>无分组</td><td class='n'>3</td><td class='n'>3</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr><tr><td class='k'>多维分组+排序</td><td class='n'>2</td><td class='n'>2</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:100.0%"></div></div> <b style='color:#2f9e44'>100.0%</b></td></tr></tbody>
+  </table>
+
+  <h2>二、维度间对比分析</h2>
+  <table>
+    <thead><tr><th>维度</th><th class="n">题量</th><th>整体准确率</th><th>表现最好</th><th>表现最弱</th></tr></thead>
+    <tbody><tr><td>query_type</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>TopN（100.0%）</td><td>占比计算（66.67%）</td></tr><tr><td>aggregation</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>COUNT（100.0%）</td><td>多聚合（83.33%）</td></tr><tr><td>join</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>单表（100.0%）</td><td>自关联（50.0%）</td></tr><tr><td>filter</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>条件表达式（100.0%）</td><td>HAVING（0.0%）</td></tr><tr><td>time</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>按年（100.0%）</td><td>无（90.32%）</td></tr><tr><td>group_order</td><td class='n'>34</td><td><div style="background:#eef1f5;border-radius:4px;height:10px;width:130px;display:inline-block;vertical-align:middle;overflow:hidden"><div style="background:#2f9e44;height:10px;width:91.18%"></div></div> <b>91.18%</b></td><td>单维分组（100.0%）</td><td>分组+排序（78.57%）</td></tr></tbody>
+  </table>
+
+  <h2>三、失败归因分析</h2>
+  <table>
+    <thead><tr><th style="width:60px">题号</th><th style="width:190px">错误类型</th>
+      <th>根因</th><th style="width:250px">数据证据</th></tr></thead>
+    <tbody><tr><td>D06</td><td><b>待分析</b><div class='reason'></div></td><td class='reason'>行数不同：预期 17 行，实际 15 行</td><td class='reason'></td></tr><tr><td>E06</td><td><b>待分析</b><div class='reason'></div></td><td class='reason'>行内容不同：预期 ('青铜会员', 4.2)，实际 ('青铜会员', 2.96)</td><td class='reason'></td></tr><tr><td>E07</td><td><b>待分析</b><div class='reason'></div></td><td class='reason'>行数不同：预期 10 行，实际 0 行</td><td class='reason'></td></tr></tbody>
+  </table>
+  <div class="note" style="margin-top:14px">
+    <b>其它发现</b>
+    <ul><li>无</li></ul>
+  </div>
+
+  <h2>四、token 消耗与时间段分布</h2>
+  <table>
+    <thead><tr><th>批次</th><th class="n">题量</th><th class="n">总 token</th><th class="n">输入</th>
+      <th class="n">输出</th><th class="n">调用次数</th><th class="n">耗时</th><th class="n">准确率</th><th>时间段（UTC）</th></tr></thead>
+    <tbody><tr><td>第 1 批</td><td class='n'>11</td><td class='n'>35,440</td><td class='n'>19,367</td><td class='n'>16,073</td><td class='n'>11</td><td class='n'>361.16s</td><td class='n'>100.0%</td><td class='ts'>10:03:16 → 10:09:17 UTC</td></tr><tr><td>第 2 批</td><td class='n'>11</td><td class='n'>32,251</td><td class='n'>19,506</td><td class='n'>12,745</td><td class='n'>11</td><td class='n'>305.93s</td><td class='n'>100.0%</td><td class='ts'>10:09:17 → 10:14:23 UTC</td></tr><tr><td>第 3 批</td><td class='n'>11</td><td class='n'>41,276</td><td class='n'>20,011</td><td class='n'>21,265</td><td class='n'>11</td><td class='n'>511.11s</td><td class='n'>72.7%</td><td class='ts'>10:14:23 → 10:22:54 UTC</td></tr><tr><td>第 4 批</td><td class='n'>1</td><td class='n'>2,495</td><td class='n'>1,869</td><td class='n'>626</td><td class='n'>1</td><td class='n'>12.64s</td><td class='n'>100.0%</td><td class='ts'>10:22:54 → 10:23:07 UTC</td></tr></tbody>
+  </table>
+  <div class="note" style="margin-top:14px">
+    <b>token 去向</b>：输入 60,753 / 输出 50,709，
+    共 34 次大模型调用。
+    各阶段累计耗时：generate 1190.13s；execute 0.49s；recall 0.04s。
+  </div>
+
+  <h2>五、未通过题目清单</h2>
+  <table>
+    <thead><tr><th>题号</th><th>问题</th><th>判定</th><th>原因</th></tr></thead>
+    <tbody><tr><td>D06</td><td class='q'>订单金额合计超过 20000 元的客户有哪些？请给出客户姓名和订单金额合计。</td><td><span class='badge b-wrong_result'>结果不符</span></td><td class='reason'>行数不同：预期 17 行，实际 15 行</td></tr><tr><td>E06</td><td class='q'>各会员等级客户的人均订单数是多少？请按人均订单数降序排列，保留两位小数。</td><td><span class='badge b-wrong_result'>结果不符</span></td><td class='reason'>行内容不同：预期 ('青铜会员', 4.2)，实际 ('青铜会员', 2.96)</td></tr><tr><td>E07</td><td class='q'>各一级商品分类的销售额，分别占全站销售额的百分之多少？请用百分数表示并保留两位小数，按占比降序排列。</td><td><span class='badge b-wrong_result'>结果不符</span></td><td class='reason'>行数不同：预期 10 行，实际 0 行</td></tr></tbody>
+  </table>
+
+  <h2>六、结论与建议</h2>
+  <div class="note">
+    <ul><li>无</li></ul>
+  </div>
+
+  <h2>七、评测环境与口径</h2>
+  <div class="note">
+    <ul>
+      <li>业务库：<code>mysql://root:***@127.0.0.1:3306/business_v2</code>（评测专用库，与生产库物理隔离）</li>
+      <li>知识库：<code>E:\Project\python\NL2SQL\bi-nl2sql-self-evolve\data\eval\ukf_business_v2.db</code>；向量库：<code>E:\Project\python\NL2SQL\bi-nl2sql-self-evolve\data\eval\vector_store_business_v2</code></li>
+      <li>判定口径：结果集等价（忽略行序与列名），数值统一 2 位小数；<b>SQL 写法不同但结果一致判为正确</b></li>
+      <li>五档判定互斥：结果正确 / 结果不符 / 执行失败 / 校验拦截 / 未生成 SQL</li>
+    </ul>
+  </div>
+</div>
+</body>
+</html>
