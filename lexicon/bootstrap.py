@@ -40,13 +40,18 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
 
         created = updated = 0
         for col in columns:
+            comment = _clean_comment(_column_comment(schema.content, col.table_name, col.column_name))
+            definition, usage_hint = split_definition(comment)
+            short_name = _short_business_name(definition)
             entity, is_new = upsert_entity(
                 s,
                 entity_type="term",
                 name=f"{col.table_name}.{col.column_name}",
                 table_name=col.table_name,
                 column_name=col.column_name,
-                biz_desc=_clean_comment(_column_comment(schema.content, col.table_name, col.column_name)),
+                business_name=short_name,
+                biz_desc=definition,
+                meta={"usage_hint": usage_hint} if usage_hint else None,
                 source="profile",
                 confidence=1.0,
             )
@@ -54,6 +59,9 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
             updated += int(not is_new)
 
             add_alias(s, entity.id, col.column_name, alias_type="term")
+            if short_name:
+                # 短注释本身就是业务叫法，必须进别名表，否则中文问题检索不到它
+                add_alias(s, entity.id, short_name, alias_type="term")
             if is_new or _evidence_changed(s, entity.id, _fact_claim(col)):
                 add_evidence(
                     s, entity.id,
@@ -129,6 +137,53 @@ def _column_comment(content: dict[str, Any], table: str, column: str) -> str:
             if c.get("name") == column:
                 return c.get("comment") or ""
     return ""
+
+
+PUNCT = "，。；：、（）()《》【】,.;:()<>"
+
+# 口径话术的起点标记：句子里一旦出现这些词，后半句通常是"什么时候该过滤"
+USAGE_MARKERS = ("仅统计", "只统计", "不含", "不包括", "不包含", "仅包含", "仅计", "口径")
+
+
+def split_definition(comment: str | None) -> tuple[str | None, str | None]:
+    """把一句注释拆成「定义」与「口径候选」。
+
+    ⚠️ 这是约束表 C1 的落地：`customers.total_amount` 的注释后半句
+    「仅统计已付款/已发货/已完成订单」一旦整句进 Prompt，模型会给**整条查询**加
+    `order_status` 过滤，旧系统实测净 −5 题。
+    因此定义进 `biz_desc`（会渲染），口径进 `meta["usage_hint"]`（**不渲染**，留给 S5 分类器与人工审核）。
+    """
+    if not comment:
+        return None, None
+    text = comment.strip()
+    for sep in ("；", ";"):
+        head, _, tail = text.partition(sep)
+        if tail and any(marker in tail for marker in USAGE_MARKERS):
+            return head.strip() or None, tail.strip() or None
+    for marker in USAGE_MARKERS:
+        idx = text.find(marker)
+        if idx > 0:
+            return text[:idx].strip(" ，,、") or None, text[idx:].strip()
+    return text or None, None
+
+
+def _short_business_name(definition: str | None) -> str | None:
+    """取定义的**首个片段**作业务名："订单状态：待付款/…" → "订单状态"。
+
+    只取第一段，不带枚举列表 —— 业务名要能被用户口径说出来，列表不能。
+    """
+    if not definition:
+        return None
+    head = definition
+    for ch in "：:（(，,、/":
+        if ch in head:
+            head = head.split(ch, 1)[0]
+    head = head.strip()
+    if not (2 <= len(head) <= 12):
+        return None
+    if head.isdigit():
+        return None
+    return head
 
 
 def _clean_comment(comment: str) -> str | None:

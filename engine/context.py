@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,9 +25,6 @@ MAX_VALUE_HITS = 8
 MAX_RELATION_HITS = 8
 MAX_ENTITIES = 30
 
-_CJK = re.compile(r"[\u4e00-\u9fff]+")
-_ASCII_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
 
 @dataclass
 class DictionaryContext:
@@ -36,7 +32,10 @@ class DictionaryContext:
     terms: list[dict[str, Any]] = field(default_factory=list)
     values: list[dict[str, Any]] = field(default_factory=list)
     relations: list[dict[str, Any]] = field(default_factory=list)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
     hit_tables: list[str] = field(default_factory=list)
+    vector_used: bool = False
+    vector_note: str = ""
 
     @property
     def is_empty(self) -> bool:
@@ -46,66 +45,42 @@ class DictionaryContext:
 # --------------------------------------------------------------------------
 # 召回
 # --------------------------------------------------------------------------
-def _ngrams(text: str) -> set[str]:
-    """中文按 2-gram 切，英文/标识符按整词切。够用且不引入分词依赖。"""
-    grams: set[str] = set()
-    for seg in _CJK.findall(text or ""):
-        grams.update(seg[i : i + 2] for i in range(len(seg) - 1))
-        if len(seg) == 1:
-            grams.add(seg)
-    grams.update(w.lower() for w in _ASCII_WORD.findall(text or ""))
-    return grams
+def retrieve(
+    question: str, bundle: SnapshotBundle | None = None, *, use_vector: bool = True
+) -> DictionaryContext:
+    """AC 精确召回 + 向量补召回（S6）。
 
+    索引与集合都按 `snapshot_id` 隔离并缓存在进程内：
+    切快照 = 换 id = 换索引，不需要重启，也不会读到旧知识（S6 验收④）。
+    """
+    from engine.recall import recall
 
-def _entity_text(item: dict[str, Any]) -> str:
-    parts = [
-        item.get("name") or "",
-        item.get("business_name") or "",
-        item.get("biz_desc") or "",
-        item.get("column") or "",
-        item.get("table") or "",
-        *(item.get("aliases") or []),
-    ]
-    return " ".join(p for p in parts if p)
-
-
-def _score(question_grams: set[str], item: dict[str, Any]) -> float:
-    grams = _ngrams(_entity_text(item))
-    if not grams:
-        return 0.0
-    overlap = question_grams & grams
-    return len(overlap) / (len(grams) ** 0.5)
-
-
-def retrieve(question: str, bundle: SnapshotBundle | None = None) -> DictionaryContext:
     bundle = bundle or load_snapshot()
     if bundle is None:
         log.warning("词典快照为空，本轮按无词条处理")
         return DictionaryContext(snapshot_id=-1)
 
-    q_grams = _ngrams(question)
+    result = recall(question, bundle, use_vector=use_vector)
 
-    def ranked(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-        scored = [(s, it) for it in items if (s := _score(q_grams, it)) > 0]
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-        return [{**it, "_score": round(s, 3)} for s, it in scored[:limit]]
-
-    terms = ranked(bundle.terms, MAX_TERM_HITS)
-    values = ranked(bundle.values, MAX_VALUE_HITS)
-    relations = ranked(bundle.relations, MAX_RELATION_HITS)
-
-    hit_tables: list[str] = []
-    for it in terms + values:
-        t = it.get("table")
-        if t and t not in hit_tables:
-            hit_tables.append(t)
+    terms = result.by_type("term")[:MAX_TERM_HITS]
+    values = result.by_type("value")[:MAX_VALUE_HITS]
+    relations = result.by_type("relation")[:MAX_RELATION_HITS]
 
     return DictionaryContext(
         snapshot_id=bundle.snapshot_id,
-        terms=terms[: MAX_ENTITIES // 2],
+        terms=terms,
         values=values,
         relations=relations,
-        hit_tables=hit_tables,
+        candidates=[
+            {
+                "table": c.table, "column": c.column, "value": c.value,
+                "similarity": c.similarity, "freq": c.freq,
+            }
+            for c in result.candidates
+        ],
+        hit_tables=result.hit_tables,
+        vector_used=result.vector_used,
+        vector_note=result.vector_note,
     )
 
 
@@ -260,4 +235,15 @@ def render_dictionary(ctx: DictionaryContext) -> str:
         blocks.append("【关联关系】（JOIN 用）\n" + "\n".join(rel_lines))
     if rules:
         blocks.append("【筛选口径】（只有问题明确提到时才使用）\n" + "\n".join(rules))
+    if ctx.candidates:
+        cand = [
+            f"- {c['table']}.{c['column']}：最接近的实际取值是 '{c['value']}'"
+            + (f"（出现 {c['freq']} 次）" if c.get("freq") else "")
+            + f"，相似度 {c['similarity']}"
+            for c in ctx.candidates
+        ]
+        blocks.append(
+            "【候选取值】（问题里的说法在库中没有精确匹配。请使用下列实际存储值，不要臆造）\n"
+            + "\n".join(cand)
+        )
     return "\n\n".join(blocks)

@@ -93,7 +93,7 @@ def upsert_entity(
     # 内容没变就不造版本，否则版本历史会被无关重跑灌满
     changed = {
         "biz_desc": biz_desc, "usage_rule": usage_rule, "table_name": table_name,
-        "column_name": column_name, "business_name": business_name,
+        "column_name": column_name, "business_name": business_name, "meta": meta,
     }
     dirty = {k: v for k, v in changed.items() if v is not None and getattr(entity, k) != v}
     if dirty:
