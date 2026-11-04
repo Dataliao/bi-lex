@@ -30,7 +30,10 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
         "bi-lex 启动 env={} db={} 版本={} 只读账号={}",
         settings.app_env, ready["identity"], ready["server_version"], ready["readonly"],
     )
+    scheduler = service.start_scheduler()
     yield
+    if scheduler is not None:
+        scheduler.shutdown(wait=False)
     service.shutdown()
     log.info("bi-lex 退出")
 
@@ -58,6 +61,23 @@ def api_query(payload: QueryRequest) -> dict[str, Any]:
 @app.post("/api/replay")
 def api_replay(payload: ReplayRequest) -> dict[str, Any]:
     return service.replay(payload.ids, payload.repeat, payload.name)
+
+
+@app.get("/api/audit/trace/{trace_id}")
+def api_audit_trace(trace_id: str) -> dict[str, Any]:
+    result = service.audit_trace(trace_id)
+    return result or {"error": "trace 不存在"}
+
+
+@app.get("/api/audit/entity/{entity_id}")
+def api_audit_entity(entity_id: int) -> dict[str, Any]:
+    result = service.audit_entity(entity_id)
+    return result or {"error": "实体不存在"}
+
+
+@app.get("/api/review/queue")
+def api_review_queue() -> list[dict[str, Any]]:
+    return service.review_queue()
 
 
 @app.get("/api/traces", response_model=list[TraceItem])

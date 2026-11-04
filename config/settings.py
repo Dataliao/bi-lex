@@ -71,6 +71,16 @@ class Settings(BaseSettings):
 
     # ---------- Schema 注入 ----------
     schema_prune_min_chars: int = 6000  # 0=总是裁剪  -1=从不裁剪
+
+    # ---- 时效与巡检（S9）----
+    freshness_warn_days: int = 90      # 超过 → 降权第一档
+    freshness_stale_days: int = 180    # 超过 → 标记 stale（仍留在召回池，权重更低）
+    freshness_decay_warn: float = 0.85
+    freshness_decay_stale: float = 0.6
+    patrol_enabled: bool = False       # 默认关：开发/测试不该被定时任务打扰
+    patrol_hour: int = 3
+    patrol_min_hits: int = 5           # 命中次数少于它不评估"改写率"（样本太小）
+    patrol_rewrite_rate: float = 0.3   # 命中后仍失败的占比超它 → 进复核队列
     schema_include_comment: bool = False
     # 逗号分隔的「表.字段」名单。**保持字符串类型**：pydantic-settings 会先按 JSON
     # 解析复杂类型再交给校验器，写成 list[str] 会让 .env 里的逗号串直接报错。

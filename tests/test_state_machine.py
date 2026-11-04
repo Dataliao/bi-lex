@@ -51,9 +51,14 @@ def test_rolled_back_must_return_to_candidate() -> None:
     assert not can_transition("rolled_back", "active")
 
 
-def test_only_active_and_validating_are_retrievable() -> None:
-    assert RETRIEVABLE == {"active", "validating"}
+def test_retrievable_includes_stale_but_never_candidate() -> None:
+    """S9 明确禁止"过期即下架"：stale 要留在召回池里降权，而不是被摘掉。
+
+    真正该被排除的是"还没审的"（candidate）与"已作废的"（deprecated）。
+    """
+    assert RETRIEVABLE == {"active", "validating", "stale"}
     assert "candidate" not in RETRIEVABLE
+    assert "deprecated" not in RETRIEVABLE
 
 
 def test_upsert_defaults_to_candidate() -> None:

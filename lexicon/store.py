@@ -26,6 +26,7 @@ from db.models import (
     LexVersion,
 )
 from db.session import system_session
+from lexicon.freshness import normalize_ts
 from lexicon.state import RETRIEVABLE, ensure_transition
 from telemetry.logger import get_logger
 
@@ -74,11 +75,15 @@ def upsert_entity(
     ).scalar_one_or_none()
 
     if entity is None:
+        now = datetime.now()
         entity = LexEntity(
             entity_type=entity_type, name=name, scope=scope, table_name=table_name,
             column_name=column_name, business_name=business_name, biz_desc=biz_desc,
             usage_rule=usage_rule, meta=meta, source=source, confidence=confidence,
             status=status, version_no=1,
+            # 冷启动的知识来自本次画像扫描，等于刚核过 —— 起算点设成现在，
+            # 否则永远算不出"多久没核"，时效机制就形同虚设。
+            valid_from=now, last_verified_at=now,
         )
         session.add(entity)
         session.flush()
@@ -285,6 +290,10 @@ def _serialize(entities: list[LexEntity], aliases: dict[int, list[str]]) -> dict
             "column": e.column_name,
             "meta": e.meta or {},
             "aliases": sorted(aliases.get(e.id, [])),
+            # 时效信息随知识一起进快照：召回是热路径，不该每问一次去查两张表
+            "status": e.status,
+            "verified_at": normalize_ts(e.last_verified_at or e.valid_from),
+            "valid_to": normalize_ts(e.valid_to),
         }
         key = {"term": "terms", "value": "values", "metric": "metrics", "relation": "relations"}[e.entity_type]
         buckets[key].append(item)

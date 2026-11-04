@@ -13,7 +13,7 @@ from db.session import dispose_all, ping_both, system_session
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
-VERSION = "0.5.0-s8"
+VERSION = "0.6.0-s9"
 
 
 def current_snapshot_id() -> int | None:
@@ -56,6 +56,26 @@ def startup_check() -> dict:
     }
 
 
+def start_scheduler() -> Any:
+    """每日巡检调度。放在 service 层，是因为路由层不许碰 engine（分层守卫）。"""
+    from config.settings import settings
+
+    if not settings.patrol_enabled:
+        return None
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from engine.patrol import run as run_patrol
+
+    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    scheduler.add_job(
+        run_patrol, "cron", hour=settings.patrol_hour, minute=0,
+        id="daily_patrol", replace_existing=True, kwargs={"dry_run": False},
+    )
+    scheduler.start()
+    get_logger(__name__).info("巡检已启用：每天 {}:00 执行", settings.patrol_hour)
+    return scheduler
+
+
 def shutdown() -> None:
     """连接池回收。放在这里而不是路由层，是为了让 api/main.py 完全不碰 db。"""
     dispose_all()
@@ -74,6 +94,29 @@ def replay(ids: list[str] | None, repeat: int, name: str) -> dict:
     from engine.replay import replay as run_replay
 
     return run_replay(ids=ids, repeat=repeat, name=name).to_dict()
+
+
+def audit_trace(trace_id: str) -> dict | None:
+    from engine.audit import trace_audit
+
+    result = trace_audit(trace_id)
+    return result.to_dict() if result else None
+
+
+def audit_entity(entity_id: int) -> dict | None:
+    from engine.audit import entity_profile, entity_traces
+
+    profile = entity_profile(entity_id)
+    if profile is None:
+        return None
+    profile["recent_traces"] = entity_traces(entity_id, limit=10)
+    return profile
+
+
+def review_queue() -> list[dict]:
+    from engine.patrol import review_queue as queue
+
+    return queue()
 
 
 def traces(limit: int = 20) -> list[dict]:

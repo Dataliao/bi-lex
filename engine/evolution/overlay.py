@@ -165,6 +165,7 @@ def same_content(a: SnapshotBundle, b: SnapshotBundle) -> bool:
                     i.get("usage_rule"), i.get("table"), i.get("column"),
                     json.dumps(i.get("meta") or {}, sort_keys=True, ensure_ascii=False),
                     tuple(sorted(i.get("aliases") or [])),
+                    i.get("status"), i.get("verified_at"), i.get("valid_to"),
                 )
                 for i in getattr(bundle, bucket)
             )

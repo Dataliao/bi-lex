@@ -20,6 +20,7 @@ from typing import Any
 
 from config.settings import settings
 from lexicon.ac import Automaton
+from lexicon.freshness import factor as freshness_factor
 from lexicon.store import SnapshotBundle, load_snapshot
 from lexicon.vector import VectorIndex
 from telemetry.logger import get_logger
@@ -180,7 +181,8 @@ def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: b
         item = items.get(m.entity_id)
         if item is None:
             continue
-        score = PRIORITY_EXACT * m.weight
+        # 时效降权：过期条目仍然命中，只是排序往后（S9：过期即下架会误伤）
+        score = PRIORITY_EXACT * m.weight * freshness_factor(item)
         cur = scored.get(m.entity_id)
         if cur is None or score > cur.score:
             scored[m.entity_id] = RecallHit(

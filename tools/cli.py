@@ -229,6 +229,117 @@ def _evolve_equivalence(args: argparse.Namespace) -> int:
     return 0 if result["same_content"] else 1
 
 
+def _maintain_patrol(args: argparse.Namespace) -> int:
+    from engine.patrol import run as run_patrol
+
+    report = run_patrol(dry_run=args.dry_run)
+    tag = "（试运行，未写库）" if report.dry_run else ""
+    print(f"巡检 {report.today}{tag}：检查 {report.checked} 条")
+    print(f"  标记 stale {len(report.stale_marked)} 条（仍留在召回池，权重降低）")
+    for name in report.stale_marked[:10]:
+        print(f"    - {name}")
+    print(f"  即将到期 {len(report.due_soon)} 条")
+    print(f"  进复核队列 {len(report.review_queued)} 条")
+    if report.snapshot_rebuilt:
+        print(f"  已重建快照 {report.snapshot_rebuilt}")
+    return 0
+
+
+def _maintain_verify(args: argparse.Namespace) -> int:
+    from engine.patrol import verify
+
+    result = verify(args.entity, operator=args.operator, valid_days=args.valid_days)
+    print(
+        f"已核验 entity {result['entity_id']}：{result['status_before']} → {result['status_after']}，"
+        f"核验日 {result['verified_at']}"
+    )
+    return 0
+
+
+def _maintain_queue(args: argparse.Namespace) -> int:
+    from engine.patrol import resolve_review, review_queue
+
+    if args.resolve is not None:
+        resolve_review(args.resolve, operator=args.operator, note=args.note or "")
+        print(f"已标记 entity {args.resolve} 复核完成")
+        return 0
+    rows = review_queue()
+    if not rows:
+        print("复核队列为空")
+        return 0
+    print(f"{len(rows)} 条待复核：")
+    for r in rows:
+        print(
+            f"  entity {r['entity_id']:>4}  {r['name']}  命中 {r['hits']} 次 / 失败 {r['bad']} 次"
+            f"（{r['rate']:.0%}） 上次核验 {r['last_verified_at']} 下次 {r['next_due']}"
+        )
+    return 0
+
+
+def _maintain_due(args: argparse.Namespace) -> int:
+    from engine.patrol import due_report
+
+    rows = due_report()
+    expired = [r for r in rows if r["expired"]]
+    overdue = [r for r in rows if r["days_overdue"] > 0 and not r["expired"]]
+    print(f"到期清单：过期 {len(expired)} 条 · 超过复核周期 {len(overdue)} 条 · 总计 {len(rows)} 条")
+    for r in rows[: args.top]:
+        flag = "已过期" if r["expired"] else (f"超期 {r['days_overdue']} 天" if r["days_overdue"] > 0 else "正常")
+        print(f"  {flag:>10}  {r['name']}  状态={r['status']}  下次核验 {r['next_due']}")
+    return 0
+
+
+def _audit_trace(args: argparse.Namespace) -> int:
+    from engine.audit import trace_audit
+
+    result = trace_audit(args.id)
+    if result is None:
+        print("trace 不存在")
+        return 1
+    print(f"[{result.created_at}] {result.question}")
+    print(f"  路径={result.path} 执行={result.exec_ok} 错误={result.error_type} 快照={result.snapshot_id}")
+    print(f"  SQL: {' '.join((result.sql or '').split())[:160]}")
+    print(f"  命中条目 {len(result.hits)} 条：")
+    for hit in result.hits:
+        print(
+            f"    entity {hit['entity_id']:>4}  {hit['name']}  当时版本 v{hit['version_no']}"
+            f"（{hit['version_action']}@{hit['version_at']}）现在={hit['status_now']}"
+        )
+    if result.repairs:
+        print("  修复动作：")
+        for rep in result.repairs:
+            print(f"    #{rep['attempt']} {rep['error_type']} → {rep['action']}（白名单={rep['whitelist_hit']}）")
+    return 0
+
+
+def _audit_entity(args: argparse.Namespace) -> int:
+    from engine.audit import entity_profile, entity_traces
+
+    profile = entity_profile(args.id)
+    if profile is None:
+        print("实体不存在")
+        return 1
+    print(f"entity {profile['entity_id']}  {profile['name']}")
+    print(
+        f"  状态={profile['status']} 版本={profile['version_no']} "
+        f"核验于={profile['verified_at']} 有效期至={profile['valid_to']}"
+    )
+    print(f"  版本链 {len(profile['versions'])} 条 · 证据卡 {len(profile['evidences'])} 条 · 审计 {len(profile['audits'])} 条")
+    traces = entity_traces(args.id, limit=args.top)
+    print(f"  被引用 {len(traces)} 次（最近）：")
+    for t in traces[: args.top]:
+        print(f"    [{t['created_at']}] {'ok' if t['exec_ok'] else t['error_type']}  {t['question'][:40]}")
+    return 0
+
+
+def _audit_export(args: argparse.Namespace) -> int:
+    from tools.export_audit import export
+
+    path = export(args.out, kind=args.kind, limit=args.limit)
+    print(f"已导出：{path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bi-lex")
     sub = ap.add_subparsers(dest="group", required=True)
@@ -306,6 +417,40 @@ def build_parser() -> argparse.ArgumentParser:
     ev_eq = ev_sub.add_parser("equivalence")
     ev_eq.add_argument("--id", type=int, required=True)
     ev_eq.set_defaults(func=_evolve_equivalence)
+
+    maintain = sub.add_parser("maintain")
+    mt_sub = maintain.add_subparsers(dest="action", required=True)
+    mt_patrol = mt_sub.add_parser("patrol")
+    mt_patrol.add_argument("--dry-run", action="store_true")
+    mt_patrol.set_defaults(func=_maintain_patrol)
+    mt_verify = mt_sub.add_parser("verify")
+    mt_verify.add_argument("--entity", type=int, required=True)
+    mt_verify.add_argument("--operator", default="cli")
+    mt_verify.add_argument("--valid-days", type=int, default=None)
+    mt_verify.set_defaults(func=_maintain_verify)
+    mt_queue = mt_sub.add_parser("queue")
+    mt_queue.add_argument("--resolve", type=int, default=None)
+    mt_queue.add_argument("--operator", default="cli")
+    mt_queue.add_argument("--note", default="")
+    mt_queue.set_defaults(func=_maintain_queue)
+    mt_due = mt_sub.add_parser("due")
+    mt_due.add_argument("--top", type=int, default=15)
+    mt_due.set_defaults(func=_maintain_due)
+
+    audit = sub.add_parser("audit")
+    au_sub = audit.add_subparsers(dest="action", required=True)
+    au_trace = au_sub.add_parser("trace")
+    au_trace.add_argument("--id", required=True)
+    au_trace.set_defaults(func=_audit_trace)
+    au_entity = au_sub.add_parser("entity")
+    au_entity.add_argument("--id", type=int, required=True)
+    au_entity.add_argument("--top", type=int, default=10)
+    au_entity.set_defaults(func=_audit_entity)
+    au_export = au_sub.add_parser("export")
+    au_export.add_argument("--out", default="data/audit_export")
+    au_export.add_argument("--kind", default="audits", choices=["audits", "queue", "due", "traces"])
+    au_export.add_argument("--limit", type=int, default=1000)
+    au_export.set_defaults(func=_audit_export)
 
     sub.add_parser("verify").set_defaults(func=_verify)
     return ap

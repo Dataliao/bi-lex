@@ -16,7 +16,7 @@ STATES: Final[tuple[str, ...]] = (
     "candidate",   # 新产出，未经证据复核
     "validating",  # 正在回放/复核
     "active",      # 生效，进入快照
-    "stale",       # 引用的结构变了，先停止生效
+    "stale",       # 已过期/待复核：**降权但不摘出召回池**（S9 明确禁止"过期即下架"）
     "deprecated",  # 确认作废
     "rolled_back", # 已被回滚（保留痕迹，不再参与检索）
 )
@@ -30,8 +30,10 @@ TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "rolled_back": frozenset({"candidate"}),
 }
 
-# 只有这两个状态会进快照、被检索到
-RETRIEVABLE: Final[frozenset[str]] = frozenset({"active", "validating"})
+# 会进快照、被检索到的状态。
+# ⚠️ `stale` 在这里是**故意**的：S9 的禁止项是"过期即下架"，因为过期条目常常仍然正确，
+# 直接摘掉会误伤。它进快照但召回时按权重因子降权（`lexicon/freshness.py`）。
+RETRIEVABLE: Final[frozenset[str]] = frozenset({"active", "validating", "stale"})
 
 
 class IllegalTransition(RuntimeError):
