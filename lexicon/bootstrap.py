@@ -14,6 +14,7 @@ from typing import Any
 
 from db.models import ColumnProfile, EnumProfile, SchemaSnapshot, RelationCandidate
 from db.session import system_session
+from db.models import LexEvidence
 from lexicon.store import (
     SnapshotBundle,
     add_alias,
@@ -53,7 +54,7 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
             updated += int(not is_new)
 
             add_alias(s, entity.id, col.column_name, alias_type="term")
-            if is_new:
+            if is_new or _evidence_changed(s, entity.id, _fact_claim(col)):
                 add_evidence(
                     s, entity.id,
                     kind="schema_fact",
@@ -62,9 +63,11 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
                         "null_rate": float(col.null_rate) if col.null_rate is not None else None,
                         "distinct": col.distinct_count,
                         "samples": col.sample_values or [],
+                        "semantic_type": col.semantic_type,
                     },
                     source={"type": "profile", "snapshot_id": snapshot_id,
                             "table": col.table_name, "column": col.column_name},
+                    confidence=_confidence(col),
                 )
 
         for enum in enums:
@@ -134,9 +137,30 @@ def _clean_comment(comment: str) -> str | None:
 
 
 def _fact_claim(col: ColumnProfile) -> str:
+    """事实型断言。**每个数字都必须能在 support 里找到**（S4 验收①的扫描对象）。"""
     bits = [f"{col.table_name}.{col.column_name} 类型 {col.data_type}"]
+    if col.semantic_type:
+        bits.append(f"语义类型 {col.semantic_type}")
     if col.null_rate is not None:
         bits.append(f"空值率 {float(col.null_rate):.2%}")
     if col.distinct_count is not None:
         bits.append(f"去重值 {col.distinct_count} 个")
     return "，".join(bits)
+
+
+def _evidence_changed(session, entity_id: int, claim: str) -> bool:
+    """同一 kind 的最近一条断言语义相同就不重复写 —— 重跑不该把版本历史灌满。"""
+    latest = (
+        session.query(LexEvidence)
+        .filter_by(entity_id=entity_id, kind="schema_fact")
+        .order_by(LexEvidence.seq.desc())
+        .first()
+    )
+    return latest is None or latest.claim != claim
+
+
+def _confidence(col: ColumnProfile) -> float:
+    """画像阶段算好的置信度（乘积式），存在 naming_features 里，这里只取出来。"""
+    features = col.naming_features or {}
+    value = features.get("confidence")
+    return float(value) if isinstance(value, (int, float)) else 1.0

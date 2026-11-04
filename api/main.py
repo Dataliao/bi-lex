@@ -25,8 +25,11 @@ WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ANN201
-    h = service.get_health()
-    log.info("bi-lex 启动 env={} db={} system_db={}", settings.app_env, h["db_identity"], h["db"])
+    ready = service.startup_check()
+    log.info(
+        "bi-lex 启动 env={} db={} 版本={} 只读账号={}",
+        settings.app_env, ready["identity"], ready["server_version"], ready["readonly"],
+    )
     yield
     service.shutdown()
     log.info("bi-lex 退出")

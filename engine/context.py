@@ -119,9 +119,12 @@ def render_schema(schema: dict[str, Any], ctx: DictionaryContext | None = None) 
     - 阈值 =0  → 总是裁剪
     - 阈值 >0  → 整库字符数 < 阈值时整库注入，否则按召回表裁剪
     - 召回为空 → 兜底整库（宁可多给，不可漏表）
+
+    关系只从 `schema["relations"]` 读 —— 那是**唯一**的关系来源（旧系统的病根是三份副本）。
     """
     tables = schema.get("tables", [])
-    full = _render_tables(tables)
+    relations = _relation_index(schema)
+    full = _render_tables(tables, relations)
     threshold = settings.schema_prune_min_chars
 
     if threshold < 0:
@@ -132,36 +135,85 @@ def render_schema(schema: dict[str, Any], ctx: DictionaryContext | None = None) 
         log.info("召回为空，兜底整库注入（{} 张表）", len(tables))
         return full
 
-    pruned = _prune(tables, ctx.hit_tables)
+    pruned = _prune(tables, ctx.hit_tables, relations)
     log.info("Schema 裁剪：{} 张 → {} 张（整库 {} 字符 ≥ 阈值 {}）",
              len(tables), len(pruned), len(full), threshold)
-    return _render_tables(pruned)
+    return _render_tables(pruned, relations)
 
 
-def _prune(tables: list[dict[str, Any]], hit_tables: list[str]) -> list[dict[str, Any]]:
+def _relation_index(schema: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    """子表 → 出边列表。兼容两处来源（快照 relations / 旧格式表内 foreign_keys），合并去重。"""
+    index: dict[str, list[dict[str, str]]] = {}
+    seen: set[tuple[str, str, str, str]] = set()
+
+    for rel in schema.get("relations", []):
+        key = (rel["child_table"], rel["child_column"], rel["parent_table"], rel["parent_column"])
+        if key in seen:
+            continue
+        seen.add(key)
+        index.setdefault(rel["child_table"], []).append(
+            {
+                "column": rel["child_column"],
+                "ref_table": rel["parent_table"],
+                "ref_column": rel["parent_column"],
+                "kind": rel.get("kind", "fk"),
+            }
+        )
+
+    for table in schema.get("tables", []):
+        for fk in table.get("foreign_keys", []) or []:
+            key = (table["name"], fk["column"], fk["ref_table"], fk["ref_column"])
+            if key in seen:
+                continue
+            seen.add(key)
+            index.setdefault(table["name"], []).append(
+                {
+                    "column": fk["column"],
+                    "ref_table": fk["ref_table"],
+                    "ref_column": fk["ref_column"],
+                    "kind": "fk",
+                }
+            )
+    for edges in index.values():
+        edges.sort(key=lambda e: e["column"])
+    return index
+
+
+def _prune(
+    tables: list[dict[str, Any]],
+    hit_tables: list[str],
+    relations: dict[str, list[dict[str, str]]],
+) -> list[dict[str, Any]]:
     """命中表 ∪ 外键出边父表。只做出边 —— 双向一跳能覆盖 60% 全库。"""
-    by_name = {t["name"]: t for t in tables}
     wanted = set(hit_tables)
     for name in list(wanted):
-        for fk in by_name.get(name, {}).get("foreign_keys", []):
-            wanted.add(fk["ref_table"])
+        for edge in relations.get(name, []):
+            wanted.add(edge["ref_table"])
     return [t for t in tables if t["name"] in wanted]
 
 
-def _render_tables(tables: list[dict[str, Any]]) -> str:
+def _render_tables(
+    tables: list[dict[str, Any]], relations: dict[str, list[dict[str, str]]] | None = None
+) -> str:
+    """结构块：表名/注释/行数 + 列名/类型/PK/FK 标记。
+
+    ⚠️ 这里**不渲染列注释**。整库铺注释会让模型把列口径当查询口径（旧系统净 −5，C1）。
+    注释只以"命中条目"形式进 `render_dictionary` 的字段说明区。
+    """
+    relations = relations or {}
     lines: list[str] = ["【可用表结构】"]
     for t in tables:
-        rows = t.get("rows")
-        lines.append(f"\n{t['name']}（{t.get('comment') or '—'}，约 {rows} 行）")
-        fk_cols = {fk["column"]: fk for fk in t.get("foreign_keys", [])}
+        lines.append(f"\n{t['name']}（{t.get('comment') or '—'}，约 {t.get('rows')} 行）")
+        fk_cols = {e["column"]: e for e in relations.get(t["name"], [])}
         pk_cols = set(t.get("primary_key") or [])
         for c in t.get("columns", []):
             marks = []
             if c["name"] in pk_cols:
                 marks.append("PK")
             if c["name"] in fk_cols:
-                fk = fk_cols[c["name"]]
-                marks.append(f"FK→{fk['ref_table']}.{fk['ref_column']}")
+                edge = fk_cols[c["name"]]
+                tag = "" if edge.get("kind") == "fk" else ",推断"
+                marks.append(f"FK→{edge['ref_table']}.{edge['ref_column']}{tag}")
             suffix = f"  [{', '.join(marks)}]" if marks else ""
             lines.append(f"  {c['name']} {c['type']}{suffix}")
     return "\n".join(lines)

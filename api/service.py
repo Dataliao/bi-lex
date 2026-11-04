@@ -40,6 +40,22 @@ def get_health() -> dict[str, Any]:
     }
 
 
+def startup_check() -> dict:
+    """启动自检：连得上、身份一致、账号是否只读。
+
+    任何一条不满足都抛异常让进程起不来 —— 带病启动的代价是后面每个阶段都难查（C3）。
+    """
+    from profile.source import assert_ready
+
+    check = assert_ready()
+    return {
+        "identity": check.identity,
+        "server_version": check.server_version,
+        "readonly": check.readonly,
+        "warnings": check.warnings,
+    }
+
+
 def shutdown() -> None:
     """连接池回收。放在这里而不是路由层，是为了让 api/main.py 完全不碰 db。"""
     dispose_all()

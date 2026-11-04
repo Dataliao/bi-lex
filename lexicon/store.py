@@ -26,6 +26,7 @@ from db.models import (
     LexVersion,
 )
 from db.session import system_session
+from lexicon.state import RETRIEVABLE, ensure_transition
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
@@ -65,7 +66,7 @@ def upsert_entity(
     source: str = "profile",
     scope: str = "shared",
     confidence: float | None = None,
-    status: str = "active",
+    status: str = "candidate",
 ) -> tuple[LexEntity, bool]:
     """按 (type, name, scope) 唯一键写入。返回 (实体, 是否新建)。"""
     entity = session.execute(
@@ -145,6 +146,48 @@ def add_evidence(
     )
 
 
+def transition(
+    session: Session, entity: LexEntity, dst: str, *, operator: str, reason: str
+) -> None:
+    """唯一允许改状态的地方：校验迁移 + 记版本 + 记审计。"""
+    src = entity.status
+    ensure_transition(src, dst)
+    before = _entity_payload(entity)
+    entity.status = dst
+    entity.version_no += 1
+    session.add(
+        LexVersion(
+            entity_id=entity.id, version_no=entity.version_no, action="transition",
+            before=before, after=_entity_payload(entity), operator=operator,
+            reason=f"{src} → {dst}：{reason}",
+        )
+    )
+    session.add(
+        LexAudit(
+            actor=operator, action="transition", target=f"entity:{entity.id}",
+            payload={"from": src, "to": dst, "reason": reason},
+        )
+    )
+
+
+def promote_all(*, operator: str = "dev-bootstrap", reason: str = "") -> int:
+    """开发期直通：candidate → validating → active。
+
+    ⚠️ 生产不允许这样批量放行，必须走 changeset + 回放 + 签署（S8）。
+    这里显式留成一个**工具函数**而不是一个开关，就是为了让它出现在调用栈里、藏不住。
+    两步都走状态机，不直接写库 —— 否则状态机就成了摆设。
+    """
+    promoted = 0
+    with system_session() as s:
+        pending = list(s.execute(select(LexEntity).where(LexEntity.status == "candidate")).scalars())
+        for entity in pending:
+            transition(s, entity, "validating", operator=operator, reason=reason or "开发期放行")
+            transition(s, entity, "active", operator=operator, reason=reason or "开发期放行")
+            promoted += 1
+    log.info("开发期放行 {} 条：candidate → active（两步均走状态机）", promoted)
+    return promoted
+
+
 # --------------------------------------------------------------------------
 # 快照
 # --------------------------------------------------------------------------
@@ -152,7 +195,7 @@ def build_snapshot(created_by: str = "bootstrap", note: str | None = None) -> Sn
     """把当前 active 条目物化成一个不可变快照，并原子切换指针。"""
     with system_session() as s:
         entities = (
-            s.execute(select(LexEntity).where(LexEntity.status.in_(("active", "validating"))))
+            s.execute(select(LexEntity).where(LexEntity.status.in_(tuple(RETRIEVABLE))))
             .scalars().all()
         )
         aliases_by_entity: dict[int, list[str]] = {}

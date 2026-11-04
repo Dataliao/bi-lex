@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # ---------- 运行时 ----------
     app_env: str = "development"
     log_level: str = "INFO"
+    # 加密 data_source.uri_secret 的密钥。未配置时退化为进程内随机密钥（重启后旧密文不可解，
+    # 会明确报错而不是解出乱码），因此正式环境必须显式配置。
+    secret_key: SecretStr = SecretStr("")
     data_dir: Path = PROJECT_ROOT / "data"
 
     # ---------- 业务库（执行侧） ----------
