@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import re
+
 from typing import Any
 
 from db.models import ColumnProfile, EnumProfile, SchemaSnapshot, RelationCandidate
@@ -78,14 +80,21 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
                     confidence=_confidence(col),
                 )
 
+        label_cache: dict[tuple[str, str], dict[str, str]] = {}
         for enum in enums:
+            key = (enum.table_name, enum.column_name)
+            if key not in label_cache:
+                label_cache[key] = _enum_labels(_column_comment(schema.content, *key))
+            # 数字码的中文标签只能从列注释里挖：`层级：1=一级分类，2=二级分类`。
+            # 没有它，Prompt 里就只剩 `categories.level = '1'，出现 10 次` —— 模型无从知道 1 是"一级"。
+            label = enum.label or label_cache[key].get(str(enum.value)) or ""
             entity, is_new = upsert_entity(
                 s,
                 entity_type="value",
                 name=f"{enum.table_name}.{enum.column_name}={enum.value}",
                 table_name=enum.table_name,
                 column_name=enum.column_name,
-                biz_desc=enum.label or "",
+                biz_desc=label,
                 meta={"value": enum.value, "freq": enum.freq,
                       "ratio": float(enum.ratio) if enum.ratio is not None else None},
                 source="profile",
@@ -93,10 +102,11 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
             )
             created += int(is_new)
             updated += int(not is_new)
+            # 别名不只在新建时加：存量实体也要能补上"一级分类"这类叫法，否则老库永远缺
+            add_alias(s, entity.id, enum.value, alias_type="value")
+            if label:
+                add_alias(s, entity.id, label, alias_type="value")
             if is_new:
-                add_alias(s, entity.id, enum.value, alias_type="value")
-                if enum.label:
-                    add_alias(s, entity.id, enum.label, alias_type="value")
                 add_evidence(
                     s, entity.id,
                     kind="enum_fact",
@@ -141,6 +151,28 @@ def _column_comment(content: dict[str, Any], table: str, column: str) -> str:
 
 PUNCT = "，。；：、（）()《》【】,.;:()<>"
 
+# "1=一级分类" / "1青铜" 两种写法都认；只取"数字 + 中文/字母"这一种模式，避免误伤普通句子
+_ENUM_PAIR = re.compile(r"(\d+)\s*[=＝:：]?\s*([\u4e00-\u9fff][\u4e00-\u9fffA-Za-z]{0,5})")
+
+
+def _enum_labels(comment: str) -> dict[str, str]:
+    """从列注释里挖「数字码 → 中文标签」。
+
+    这是本系统对"多表示歧义"最便宜的一处修复：库注释 127/127 都写了答案
+    （`层级：1=一级分类，2=二级分类`），但过去只把整句塞进 biz_desc，
+    取值条目自身是空的 —— 于是 Prompt 里只剩 `level = '1'，出现 10 次`。
+    """
+    if not comment:
+        return {}
+    text = comment.split("（")[0]  # 括号里通常是补充说明，不参与映射
+    out: dict[str, str] = {}
+    for match in _ENUM_PAIR.finditer(text):
+        code, label = match.group(1), match.group(2).strip()
+        label = re.sub(r"^(表示|为|是)", "", label).strip()  # "0 表示未支付" → "未支付"
+        if label and code not in out:
+            out[code] = label
+    return out
+
 # 口径话术的起点标记：句子里一旦出现这些词，后半句通常是"什么时候该过滤"
 USAGE_MARKERS = ("仅统计", "只统计", "不含", "不包括", "不包含", "仅包含", "仅计", "口径")
 
@@ -175,7 +207,7 @@ def _short_business_name(definition: str | None) -> str | None:
     if not definition:
         return None
     head = definition
-    for ch in "：:（(，,、/":
+    for ch in "：:（(，,、/；;=":
         if ch in head:
             head = head.split(ch, 1)[0]
     head = head.strip()

@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_temperature: float = 0.0
     llm_max_tokens: int = 2048
+    # 思考预算。None=不传（模型默认，实测会无限思考）；0=关闭思考；>0=最多想这么多 token。
+    # 🔴 实测 `max_tokens` **管不住**思考 token（max_tokens=32 时 completion 仍 896、其中思考 862），
+    #    一道三表题能想到 6000+ token、527 秒、两次 180s 超时。要控必须用这个参数。
+    llm_thinking_budget: int | None = None
 
     # ---------- 向量 ----------
     embedding_model: str = ""

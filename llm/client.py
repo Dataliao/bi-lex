@@ -69,7 +69,9 @@ class LLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         json_mode: bool = False,
+        thinking_budget: int | None = None,
     ) -> LLMResult:
+        budget = settings.llm_thinking_budget if thinking_budget is None else thinking_budget
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
@@ -78,6 +80,7 @@ class LLMClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        _apply_thinking(payload, budget)
 
         url = f"{self._base_url}/chat/completions"
         headers = {
@@ -121,6 +124,12 @@ class LLMClient:
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("llm transport error attempt={} err={}", attempt, last_error)
+                # 超时且还在思考 → 下一次直接关掉思考再试。
+                # 硬重试等于"再想 3 分钟"，降级才真的换了一条路（实测 527s → 20s 内）。
+                if budget != 0:
+                    budget = 0
+                    _apply_thinking(payload, 0)
+                    log.warning("思考已降级：后续重试关闭 thinking（首次超时 {}）", type(exc).__name__)
                 self._backoff(attempt)
 
         raise LLMError(f"重试 {self._retries} 次仍失败：{last_error}")
@@ -140,6 +149,23 @@ class LLMClient:
     @staticmethod
     def _backoff(attempt: int) -> None:
         time.sleep(min(2.0 ** (attempt - 1), 8.0))
+
+
+def _apply_thinking(payload: dict[str, Any], budget: int | None) -> None:
+    """把思考预算翻译成服务端参数。
+
+    - `None` → 不传，用模型默认（思考型模型默认开思考，且思考 token 不受 max_tokens 约束）
+    - `0`    → `enable_thinking=False`
+    - `>0`   → `thinking_budget=N`
+    """
+    payload.pop("enable_thinking", None)
+    payload.pop("thinking_budget", None)
+    if budget is None:
+        return
+    if budget <= 0:
+        payload["enable_thinking"] = False
+    else:
+        payload["thinking_budget"] = budget
 
 
 def get_llm() -> LLMClient:

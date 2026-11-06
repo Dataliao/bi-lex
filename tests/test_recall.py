@@ -12,8 +12,10 @@ from engine.recall import (
     PRIORITY_EXACT,
     PRIORITY_VECTOR,
     Candidate,
+    RecallHit,
     _best_window_ratio,
     _disambiguate,
+    _limit_value_noise,
     recall,
 )
 from lexicon.store import SnapshotBundle, load_snapshot
@@ -121,3 +123,70 @@ def test_index_follows_snapshot_id_without_restart() -> None:
     r2 = recall("运单号是多少", b2, use_vector=False)
     assert r1.snapshot_id == 999 and r2.snapshot_id == 1000
     assert r1.hits == [] and [h.name for h in r2.hits] == ["shipments.tracking_no"]
+
+
+# --------------------------------------------------------------------------
+# 命中联动与噪声抑制（S10 诊断实测发现的两处真缺陷）
+# --------------------------------------------------------------------------
+def _bundle_with_status_values() -> SnapshotBundle:
+    rows = [("已完成", 300), ("已取消", 200), ("待付款", 100),
+            ("已发货", 90), ("已付款", 80), ("已退款", 70), ("异常", 1)]
+    return SnapshotBundle(
+        snapshot_id=998, entity_count=8, alias_count=0, content_hash="fake-status",
+        terms=[{"id": 1, "name": "orders.order_status", "business_name": "订单状态",
+                "table": "orders", "column": "order_status", "aliases": ["order_status"],
+                "biz_desc": "", "meta": {}}],
+        values=[
+            {"id": 10 + i, "name": f"orders.order_status={v}", "business_name": None,
+             "table": "orders", "column": "order_status", "aliases": [],
+             "biz_desc": "", "meta": {"value": v, "freq": freq}}
+            for i, (v, freq) in enumerate(rows)
+        ],
+        relations=[],
+    )
+
+
+def test_column_hit_expands_its_values_sorted_by_freq() -> None:
+    """命中了列，就要把它的一级枚举带上。
+
+    A01 实测反例：8 个取值名额被 `quantity=10/5/1/4/2` 占满，
+    而"各订单状态"要的六个状态一个都没进来 —— 模型只能靠猜。
+    """
+    b = _bundle_with_status_values()
+    r = recall("各订单状态有多少订单", b, use_vector=False)
+
+    values = [h for h in r.hits if h.entity_type == "value"]
+    assert len(values) == 6, "每列最多补 6 个，多的不塞"
+    assert [h.item["meta"]["value"] for h in values] == [
+        "已完成", "已取消", "待付款", "已发货", "已付款", "已退款"
+    ], "按出现次数降序，'异常' 只有 1 次，排不进来"
+    assert all(h.source == "expand" for h in values)
+    assert values[0].score < r.hits[0].score, "补入的取值分数要打折，不能压过列本身"
+
+
+def test_vector_values_are_limited_per_column() -> None:
+    """向量召回的同一列取值最多留 2 个；精确命中与联动补入不受限。"""
+    def hit(eid: int, src: str) -> RecallHit:
+        return RecallHit(
+            entity_id=eid, name=f"quantity={eid}", entity_type="value", score=0.4,
+            source=src, item={"table": "order_items", "column": "quantity"},
+        )
+
+    hits = [hit(i, "vector") for i in range(5)] + [hit(90, "expand"), hit(91, "exact")]
+    out = _limit_value_noise(hits)
+    assert len(out) == 4, "5 个向量取值只留 2 个，另加 expand/exact 各 1 个"
+    assert {h.source for h in out} == {"vector", "expand", "exact"}
+
+
+def test_no_candidates_for_columns_never_hit() -> None:
+    """候选只在"已命中的列"里找。
+
+    字符巧合能到 0.5 的太多了：B04「各销售渠道下每个二级分类的商品金额」
+    曾被塞进 `pay_method → 现金` 这个与问题毫无关系的候选，白占 Prompt。
+    """
+    b = _bundle()
+    fake = [RecallHit(entity_id=2, name="orders.total_amount", entity_type="term",
+                      score=1.0, source="exact", item=b.terms[1])]
+    assert _disambiguate("华北地区的订单", b, fake) == []
+    # 同一句问题，不想过滤时仍能拿到候选（保留给离线分析的入口）
+    assert _disambiguate("华北地区的订单", b)

@@ -34,6 +34,9 @@ PRIORITY_VECTOR = 0.6
 MIN_VALUE_PATTERN_LEN = 2
 CANDIDATE_THRESHOLD = 0.5
 MAX_CANDIDATES = 3
+EXPAND_RATIO = 0.5  # 联动补入的取值，分数打这个折
+EXPAND_MAX_VALUES = 6  # 每列最多补几个取值（枚举列通常 ≤8 个）
+MAX_VECTOR_VALUES_PER_COLUMN = 2  # 向量召回的取值每列最多留几个
 TIE_MARGIN = 0.05  # 相似度差在 5% 内视为并列，全部作为候选
 
 WEIGHTS = {
@@ -218,9 +221,77 @@ def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: b
             elif score > cur.score:  # 精确命中优先，不被向量覆盖
                 cur.score = score
 
-    result.hits = sorted(scored.values(), key=lambda h: (-h.score, h.entity_id))[:TOP_N]
-    result.candidates = _disambiguate(question, bundle)
+    merged = sorted(scored.values(), key=lambda h: (-h.score, h.entity_id))
+    merged = _expand_column_values(merged, bundle, items)
+    merged = _limit_value_noise(merged)
+    result.hits = merged[:TOP_N]
+    result.candidates = _disambiguate(question, bundle, result.hits)
     return result
+
+
+# ----------------------------------------------------------------------
+# 命中联动与噪声抑制
+# ----------------------------------------------------------------------
+def _expand_column_values(
+    hits: list[RecallHit], bundle: SnapshotBundle, items: dict[int, dict[str, Any]],
+    *, max_per_column: int = EXPAND_MAX_VALUES,
+) -> list[RecallHit]:
+    """命中了某一列，就把它的一级取值一起带上（score 打 EXPAND_RATIO 折）。
+
+    用户问「各订单状态」，模型必须知道库里到底有哪几个状态。只给列名不给取值，
+    等于让模型猜枚举 —— A01 实测：8 个取值名额被 `quantity=10/5/1/4/2` 占满，
+    而真正该给的 `order_status` 六个枚举一个都没进来。
+    """
+    by_column: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in bundle.values:
+        by_column.setdefault((item.get("table") or "", item.get("column") or ""), []).append(item)
+
+    seen = {h.entity_id for h in hits}
+    extra: list[RecallHit] = []
+    for hit in hits:
+        if hit.entity_type != "term":
+            continue
+        key = (hit.item.get("table") or "", hit.item.get("column") or "")
+        pool = by_column.get(key)
+        if not pool:
+            continue
+        # 按出现次数降序挑，同频次按值排序 —— 保证同一快照下结果可复现
+        pool = sorted(
+            pool,
+            key=lambda i: (-((i.get("meta") or {}).get("freq") or 0), str((i.get("meta") or {}).get("value") or "")),
+        )
+        for item in pool[:max_per_column]:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            full = items.get(item["id"]) or {**item, "entity_type": "value"}
+            extra.append(
+                RecallHit(
+                    entity_id=item["id"], name=full.get("name", ""), entity_type="value",
+                    score=round(hit.score * EXPAND_RATIO, 4), source="expand", item=full,
+                )
+            )
+    # 必须重排：补入的取值（0.5 分）要压过无关的向量噪声（0.4 分），
+    # 否则它们会排在 TOP_N 之外被截掉 —— 那就等于没补。
+    return sorted(hits + extra, key=lambda h: (-h.score, h.entity_id))
+
+
+def _limit_value_noise(hits: list[RecallHit]) -> list[RecallHit]:
+    """向量召回的取值每列最多留 MAX_VECTOR_VALUES_PER_COLUMN 个。
+
+    同一列的枚举值重复召回纯属刷屏：`quantity=10/5/1/4/2` 这种对"各状态件数"
+    毫无用处，却挤掉了真正该给的枚举。精确命中与联动补入的不受限。
+    """
+    seen: dict[tuple[str, str], int] = {}
+    out: list[RecallHit] = []
+    for hit in hits:
+        if hit.entity_type == "value" and hit.source == "vector":
+            key = (hit.item.get("table") or "", hit.item.get("column") or "")
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > MAX_VECTOR_VALUES_PER_COLUMN:
+                continue
+        out.append(hit)
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -243,10 +314,16 @@ def _best_window_ratio(question: str, value: str) -> float:
     return round(best, 3)
 
 
-def _disambiguate(question: str, bundle: SnapshotBundle) -> list[Candidate]:
+def _disambiguate(
+    question: str, bundle: SnapshotBundle, hits: list[RecallHit] | None = None
+) -> list[Candidate]:
     """问题里出现了"像某个枚举值但又不是"的说法时，返回同列的有限候选。
 
-    判据：与该列某个取值的字符相似度 ≥0.5 且 <1（完全相等的情况 AC 已经命中了）。
+    判据有两条，缺一不可：
+    1. 该列必须**已被问题命中**（出现在 hits 里）。这是为了杀掉字符巧合：
+       "各销售渠道下每个二级分类的金额" 与 `pay_method=现金` 相似度也能到 0.5，
+       但问题里根本没有"付款/支付"的意思，给出这个候选纯属噪声。
+    2. 与该列某个取值的字符相似度 ≥0.5 且 <1（完全相等时 AC 已经命中）。
     只在同一列内比较 —— 跨列比较会把"华东"和"已取消"凑成一对。
     """
     by_column: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -254,8 +331,18 @@ def _disambiguate(question: str, bundle: SnapshotBundle) -> list[Candidate]:
         key = (item.get("table") or "", item.get("column") or "")
         by_column.setdefault(key, []).append(item)
 
+    hit_columns: set[tuple[str, str]] | None = None
+    if hits is not None:
+        hit_columns = {
+            (h.item.get("table") or "", h.item.get("column") or "")
+            for h in hits
+            if h.entity_type in ("term", "value")
+        }
+
     out: list[Candidate] = []
     for (table, column), items in sorted(by_column.items()):
+        if hit_columns is not None and (table, column) not in hit_columns:
+            continue
         # 这一列已经在问题里精确出现了，就不该再给候选 —— 用户的需求已经明确
         if any(str((it.get("meta") or {}).get("value") or "") in question for it in items):
             continue
