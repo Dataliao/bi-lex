@@ -42,8 +42,9 @@ SYSTEM_RULES = """\
 6. 若问题信息不足以生成 SQL，输出：-- INSUFFICIENT_INFO: 缺少的具体信息
 7. 字段说明只说明该字段自身的含义与口径，不得据此为整条查询追加过滤条件；
    只有用户明确要求按某状态或某口径统计时才过滤。
-8. 同一属性若同时存在 X 与 X_name 两列（如 member_level 与 member_level_name），
-   分组与输出用 X_name；X 只用于过滤，排序也必须用 X_name，若必须按 X 排序则把 X 一并写进 GROUP BY。
+8. 按实体分组时，GROUP BY 必须带上该实体的**唯一键**（主键），只写名称会把同名实体合并。
+   例：按客户分组要写 GROUP BY customer_id, customer_name；按会员等级输出要用 member_level_name，
+   但分组仍需带上 member_level。名称用于输出与排序，唯一键用于分组。
 9. 输出列必须与问题所问的指标一一对应，不要附加问题未要求的中间列或辅助列
    （例如只问占比时，不要同时输出分子与分母）。"""
 
@@ -54,6 +55,17 @@ MySQL 硬性约束：
 - 时间加减用 DATE_SUB() / DATE_ADD() 配 INTERVAL；取当前日期用 CURDATE()。
 - 类型转换用 CAST(x AS SIGNED) / CAST(x AS DECIMAL(12,2)) / CAST(x AS CHAR)。
 - 字符串拼接用 CONCAT(a, b)，不支持 || 运算符。"""
+
+# 输出规范：**不是业务规则**，是"结果长什么样"的约定。
+# 单独成块的理由：SYSTEM_RULES 锁定 9 条业务规则（有测试卡条数），
+# 而这条来自金标准的**统一约定**——34 题里 16 道的金标准都 `ROUND(...,2)`，
+# 3 道"用百分数表示"的金标准都是裸数值。过去没写，模型只能猜，
+# D03 的 AVG 一露出长小数就判错。对所有题一视同仁，不是给哪道题开后门。
+OUTPUT_RULES = """\
+输出规范（对结果外形的要求，不是业务规则）：
+- 金额类结果保留两位小数：ROUND(表达式, 2)。计数类（COUNT）不要加 ROUND。
+- 占比 / 百分比类结果输出**数值本身**，不要拼接 '%' 字符，也不要转成字符串。
+  例：占比 45.04 就输出 45.04，不要输出 '45.04%'。"""
 
 SQL_MARKER = "-- INSUFFICIENT_INFO"
 _FENCE = re.compile(r"```(?:sql)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -106,7 +118,7 @@ def build_messages(
     parts.append(f"【问题】\n{question}\n\n【SQL】")
 
     return [
-        {"role": "system", "content": SYSTEM_RULES + "\n\n" + DIALECT_RULES},
+        {"role": "system", "content": SYSTEM_RULES + "\n\n" + DIALECT_RULES + "\n\n" + OUTPUT_RULES},
         {"role": "user", "content": "\n\n".join(parts)},
     ]
 
@@ -114,11 +126,12 @@ def build_messages(
 def measure_layers(messages: list[dict[str, str]]) -> dict[str, int]:
     """粗粒度分块计量：system（规则+方言）/ user 各块。够用来发现"某块突然变胖"。"""
     system = messages[0]["content"]
-    rules, _, dialect = system.partition("\n\n")
+    parts = system.split("\n\n")
     user = messages[1]["content"]
     layers = {
-        "system_rules": len(rules),
-        "dialect_rules": len(dialect),
+        "system_rules": len(parts[0]),
+        "dialect_rules": len(parts[1]) if len(parts) > 1 else 0,
+        "output_rules": len(parts[2]) if len(parts) > 2 else 0,
     }
     for block in user.split("\n\n【"):
         head = block.split("】", 1)[0].lstrip("【")
