@@ -15,16 +15,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
-from collections import Counter
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
-
-import sqlglot
-from sqlglot import exp
 
 ROOT = Path(__file__).resolve().parent.parent
 # ⚠️ 必须**强制**放到 sys.path[0]：包名 `profile` 与标准库 `profile.py` 同名，
@@ -35,9 +29,9 @@ if str(ROOT) in sys.path:
 sys.path.insert(0, str(ROOT))
 
 from config.settings import settings  # noqa: E402
-from engine import guard  # noqa: E402
-from engine.execute import execute  # noqa: E402
+from engine import diagnosis, guard  # noqa: E402
 from engine.context import render_dictionary, render_schema, retrieve  # noqa: E402
+from engine.execute import execute  # noqa: E402
 from engine.generate import build_messages, measure_layers  # noqa: E402
 from engine.normalize import extract_time_range, question_hash, render_time_block, unit_hints  # noqa: E402
 from engine.pipeline import answer  # noqa: E402
@@ -46,73 +40,11 @@ from engine.replay import _same_result, load_gold  # noqa: E402
 from profile.service import get_schema  # noqa: E402
 from lexicon.store import current_snapshot_id, load_snapshot  # noqa: E402
 
-
-def _tables_in(sql: str) -> set[str]:
-    try:
-        tree = sqlglot.parse_one(sql, read="mysql")
-    except Exception:  # noqa: BLE001
-        return set()
-    return {t.name for t in tree.find_all(exp.Table) if t.name}
-
-
-def _columns_in(sql: str) -> set[tuple[str, str]]:
-    """(真实表名, 列)。
-
-    🔴 必须先把 `o.order_status` 里的别名 `o` 映射回 `orders`：金标准 SQL 一律带别名，
-    直接拿 `col.table` 当表名会让"知识送达率"恒为 0 —— 这个假 0 比真 0 更有害。
-    """
-    try:
-        tree = sqlglot.parse_one(sql, read="mysql")
-    except Exception:  # noqa: BLE001
-        return set()
-    alias_map: dict[str, str] = {}
-    for t in tree.find_all(exp.Table):
-        if t.name:
-            alias_map[t.alias_or_name] = t.name
-            alias_map[t.name] = t.name
-    tables = {t.name for t in tree.find_all(exp.Table) if t.name}
-    only = next(iter(tables)) if len(tables) == 1 else "?"
-    out: set[tuple[str, str]] = set()
-    for col in tree.find_all(exp.Column):
-        real = alias_map.get(col.table, col.table or only)
-        out.add((real, col.name))
-    return out
-
-
-def _num(value: Any) -> Decimal | None:
-    """把 "45.04%"、"-1,234.00" 这类展示格式归一成数值。归一不了返回 None。"""
-    if isinstance(value, (int, float, Decimal)):
-        return Decimal(str(value)).normalize()
-    text = str(value).strip().replace(",", "").replace("，", "").rstrip("%").strip()
-    if not text:
-        return None
-    try:
-        return Decimal(text).normalize()
-    except InvalidOperation:
-        return None
-
-
-def _loose_equal(a: list[list[Any]], b: list[list[Any]]) -> bool:
-    """逐格数值等价（不比较展示格式）。用来识别"模型对了、只是带了 %"。"""
-    def norm(rows: list[list[Any]]) -> Counter:
-        out: Counter = Counter()
-        for row in rows:
-            out[tuple(f"n:{_num(v)}" if _num(v) is not None else f"s:{str(v).strip()}" for v in row)] += 1
-        return out
-
-    return norm(a) == norm(b)
-
-
-def _key_columns(schema: dict[str, Any]) -> set[tuple[str, str]]:
-    """主键 + 关系两端。这些列的知识就是"用来 JOIN"，不该算进知识送达率。"""
-    out: set[tuple[str, str]] = set()
-    for table in schema.get("tables", []):
-        for col in table.get("primary_key") or []:
-            out.add((table["name"], col))
-    for rel in schema.get("relations", []):
-        out.add((rel["child_table"], rel["child_column"]))
-        out.add((rel["parent_table"], rel["parent_column"]))
-    return out
+# 探针只在这里定义一次，页面与 CLI 共用（`engine/diagnosis.py`）
+_tables_in = diagnosis.tables_in
+_columns_in = diagnosis.columns_in
+_key_columns = diagnosis.key_columns
+_loose_equal = diagnosis.loose_equal
 
 
 def _preflight(bundle, schema: dict[str, Any]) -> list[str]:
@@ -231,7 +163,7 @@ def _diagnose_one(
     out.append("")
 
     # ---------- 6~9. 真实链路 ----------
-    ans = answer(question)
+    ans = answer(question, channel="eval", qid=qid)
     out.append("### 6. 生成与执行")
     out.append(f"- 路径：`{ans.path}`　耗时 {ans.latency_ms}ms　token in/out = {ans.token_in}/{ans.token_out}")
     out.append(f"- 修复次数：{ans.repair_count}")

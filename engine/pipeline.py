@@ -57,7 +57,12 @@ class Answer:
     insufficient: bool = False
     normalized_hash: str = ""
     prompt_chars: int = 0
+    # 最后一次真实发给模型的分块（修复重试时是重试那一轮的内容）。
+    # 只给测试台展示用，不进 `to_dict()` —— /api/query 的调用方不需要这 5k 字符。
+    prompt_blocks: list[dict[str, str]] = field(default_factory=list)
     repairs: list[dict[str, Any]] = field(default_factory=list)
+    channel: str = "api"
+    qid: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +87,8 @@ class Answer:
             "insufficient": self.insufficient,
             "normalized_hash": self.normalized_hash,
             "prompt_chars": self.prompt_chars,
+            "channel": self.channel,
+            "qid": self.qid,
         }
 
 
@@ -93,10 +100,15 @@ def answer(
     schema_id: int | None = None,
     persist: bool = True,
     bundle: SnapshotBundle | None = None,
+    channel: str = "api",
+    qid: str | None = None,
 ) -> Answer:
     """`bundle` 是给 S8 回放留的口子：直接喂一个 overlay 视图（D6），不碰 `lex_pointer`。
 
     其它调用方一律不传 —— 在线的知识来源只能是"指针指向的那个快照"。
+
+    `channel` / `qid` 只影响**留痕**，不影响任何生成行为：它们是给"事后看痕迹"用的。
+    默认 `api` 是刻意的——新增调用方忘了传时，宁可被当成用户提问，也不要污染成未知。
     """
     started = time.perf_counter()
     trace_id = new_trace_id()
@@ -108,7 +120,7 @@ def answer(
 
     state = _State(
         trace_id=trace_id, question=question, schema=schema, bundle=bundle, ctx=ctx,
-        schema_id=schema_id,
+        schema_id=schema_id, channel=channel, qid=qid,
     )
 
     fixed = deterministic.lookup(question, bundle, time_range=time_range)
@@ -151,8 +163,11 @@ class _State:
     token_in: int = 0
     token_out: int = 0
     prompt_chars: int = 0
+    prompt_blocks: list[dict[str, str]] = field(default_factory=list)
     repair_count: int = 0
     repairs: list[dict[str, Any]] = field(default_factory=list)
+    channel: str = "api"
+    qid: str | None = None
 
 
 def _generate_with_repair(state: _State, client: LLMClient) -> None:
@@ -171,6 +186,7 @@ def _generate_with_repair(state: _State, client: LLMClient) -> None:
             return
 
         state.prompt_chars = gen.prompt_chars
+        state.prompt_blocks = gen.blocks
         if gen.llm:
             state.token_in += gen.llm.token_in
             state.token_out += gen.llm.token_out
@@ -345,7 +361,10 @@ def _finish(state: _State, started: float, persist: bool) -> Answer:
         insufficient=state.insufficient,
         normalized_hash=question_hash(state.question),
         prompt_chars=state.prompt_chars,
+        prompt_blocks=state.prompt_blocks,
         repairs=state.repairs,
+        channel=state.channel,
+        qid=state.qid,
     )
     if persist:
         _persist(ans)
@@ -369,6 +388,8 @@ def _persist(ans: Answer) -> None:
         hit_entity_ids=ans.hit_entity_ids or None,
         repair_count=ans.repair_count,
         normalized_hash=ans.normalized_hash or None,
+        channel=ans.channel,
+        qid=ans.qid,
     )
 
 

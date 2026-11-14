@@ -52,11 +52,19 @@ class QueryTrace(Base, TimestampMixin):
     token_out: Mapped[int | None] = mapped_column(Integer)
     hit_entity_ids: Mapped[list[int] | None] = mapped_column(JSON)
     repair_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    # 来源标记：把"谁发起的这次查询"记在痕迹上，否则回归题、随手问、pytest 的记录
+    # 在 `recent_traces` 里搅成一锅粥，只能靠问题文本反查题库来猜。
+    # 取值：api（前端自由提问）/ eval（题库诊断与评测）/ replay（离线回放）/ cli / test
+    channel: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'api'"))
+    # 来源题号。自由提问为空；回归与诊断时必须写，前端据此区分"题库 / 自由"。
+    qid: Mapped[str | None] = mapped_column(String(16))
 
     __table_args__ = (
         UniqueConstraint("trace_id", name="uq_query_trace_trace_id"),
         Index("ix_query_trace_created", "created_at"),
         Index("ix_query_trace_snapshot", "snapshot_id"),
+        Index("ix_query_trace_channel", "channel"),
+        Index("ix_query_trace_qid", "qid"),
     )
 
 

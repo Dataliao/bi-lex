@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # ---------- 运行时 ----------
     app_env: str = "development"
     log_level: str = "INFO"
+    # HTTP 服务监听地址。放配置而不是写死在 main.py：容器/局域网演示要改的只是环境变量。
+    app_host: str = "127.0.0.1"
+    app_port: int = 5055
     # 加密 data_source.uri_secret 的密钥。未配置时退化为进程内随机密钥（重启后旧密文不可解，
     # 会明确报错而不是解出乱码），因此正式环境必须显式配置。
     secret_key: SecretStr = SecretStr("")
@@ -44,6 +47,14 @@ class Settings(BaseSettings):
     # ---------- 系统库（21 张表所在，独立于业务库） ----------
     sys_db_uri: str = ""
     sys_mysql_database: str = "bi_lex"
+    # 启动时若缺系统表则自动建表（走 alembic，含审计只读触发器）。库不存在时先建空库。
+    # 设 false 降级为"只检查、不建表"：建表属于 DDL，生产环境常由发布流程统一执行。
+    db_auto_init: bool = True
+
+    # ---------- 画像 ----------
+    # 冷启动画像：系统库里一张快照都没有时，启动阶段自动采集一次（表刚建好必备）。
+    # 已有快照不会重采 —— 结构变更由人主动跑 tools/cli.py profile run。
+    profile_auto_init: bool = True
 
     # ---------- 大模型（OpenAI 兼容客户端） ----------
     llm_api_key: SecretStr = SecretStr("")

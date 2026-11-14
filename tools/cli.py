@@ -87,7 +87,7 @@ def _lexicon_snapshot(_: argparse.Namespace) -> int:
 def _ask(args: argparse.Namespace) -> int:
     from engine.pipeline import answer
 
-    a = answer(" ".join(args.question))
+    a = answer(" ".join(args.question), channel="cli")
     print(f"SQL: {a.sql}\n")
     print(
         f"路径={a.path} 执行={a.exec_ok} 错误={a.error_type} 行数={len(a.rows)} "

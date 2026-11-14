@@ -73,6 +73,14 @@
     <div class="status" id="status"></div>
   </div>
 
+  <div class="card">
+    <div class="flex-between">
+      <h2>词典 <span class="meta" id="lex-status">读取中…</span></h2>
+      <button class="ghost" id="lex-build">构建词典</button>
+    </div>
+    <div class="status" id="lex-note"></div>
+  </div>
+
   <div class="card" id="result-card" style="display:none">
     <div class="flex-between">
       <h2>结果</h2>
@@ -200,10 +208,55 @@ async function loadTraces() {
   box.appendChild(t);
 }
 
+async function loadLexicon() {
+  try {
+    const r = await fetch('/api/lexicon/status');
+    const s = await r.json();
+    $('lex-status').textContent = s.ready
+      ? `快照 #${s.snapshot_id} · ${s.entity_count} 条`
+      : '空词典';
+    $('lex-note').textContent = s.ready
+      ? `别名 ${s.alias_count} · 候选 ${(s.by_status && s.by_status.candidate) || 0} 条待审核`
+      : '检索拿不到条目，生成的 SQL 只能靠 schema 硬猜 —— 点右边构建一次';
+  } catch (e) {
+    $('lex-status').textContent = '读取失败';
+    $('lex-note').textContent = String(e);
+  }
+}
+
+// 同步构建：几百条秒级完成；放行是开发期直通，生产要走人工审核
+async function buildLexicon() {
+  const btn = $('lex-build');
+  btn.disabled = true;
+  btn.textContent = '构建中…';
+  try {
+    const r = await fetch('/api/lexicon/build', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ promote: true }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `服务返回 ${r.status}`);
+    // 先刷新状态（徽标里的快照号要跟着变），再把这次构建的数字留在提示行上
+    await loadLexicon();
+    $('lex-note').textContent =
+      `本次构建：快照 #${d.snapshot_id} · ${d.entity_count} 条 · 新建 ${d.created} / 放行 ${d.promoted}` +
+      ` / 别名 +${d.aliases_added} · ${(d.duration_ms / 1000).toFixed(1)}s`;
+    await loadHealth();
+  } catch (e) {
+    $('lex-note').textContent = `构建失败：${e.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '构建词典';
+  }
+}
+
 $('ask').addEventListener('click', ask);
 $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
 $('refresh').addEventListener('click', loadTraces);
+$('lex-build').addEventListener('click', buildLexicon);
 loadHealth();
+loadLexicon();
 loadTraces();
 </script>
 </body>

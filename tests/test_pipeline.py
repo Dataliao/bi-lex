@@ -40,7 +40,7 @@ def _trace(trace_id: str) -> QueryTrace | None:
 
 def test_success_path_writes_full_trace() -> None:
     client = FakeClient("SELECT order_status, COUNT(*) AS c FROM orders GROUP BY order_status LIMIT 500")
-    ans = answer("各订单状态有多少订单？", client=client, persist=True)
+    ans = answer("各订单状态有多少订单？", client=client, persist=True, channel="test")
 
     assert ans.exec_ok, ans.error_message
     assert ans.rows, "空结果不代表链路断了，但这条断言要求假 SQL 真能查到数"
@@ -57,7 +57,7 @@ def test_success_path_writes_full_trace() -> None:
 
 def test_call_failure_is_not_counted_as_wrong() -> None:
     client = FakeClient(error=LLMError("HTTP 403: quota exhausted"))
-    ans = answer("随便问一句", client=client, persist=True)
+    ans = answer("随便问一句", client=client, persist=True, channel="test")
 
     assert not ans.exec_ok
     assert ans.error_type == "call_failed"
@@ -69,7 +69,7 @@ def test_call_failure_is_not_counted_as_wrong() -> None:
 
 def test_guard_failure_blocks_execution() -> None:
     client = FakeClient("DELETE FROM orders")
-    ans = answer("删掉所有订单", client=client, persist=True)
+    ans = answer("删掉所有订单", client=client, persist=True, channel="test")
 
     assert not ans.exec_ok
     assert ans.error_type == "guard_failed"
@@ -79,7 +79,7 @@ def test_guard_failure_blocks_execution() -> None:
 
 def test_insufficient_info_is_reported_not_guessed() -> None:
     client = FakeClient("-- INSUFFICIENT_INFO: 缺少时间范围")
-    ans = answer("最近卖得怎么样", client=client, persist=True)
+    ans = answer("最近卖得怎么样", client=client, persist=True, channel="test")
 
     assert ans.insufficient
     assert ans.sql == ""
@@ -125,7 +125,7 @@ GOOD_SQL = "SELECT order_status, COUNT(*) AS c FROM orders GROUP BY order_status
 
 def test_syntax_error_retries_and_recovers() -> None:
     client = ScriptedClient("selec * from orders", GOOD_SQL)
-    ans = answer("各订单状态有多少订单？", client=client, persist=True)
+    ans = answer("各订单状态有多少订单？", client=client, persist=True, channel="test")
 
     assert ans.exec_ok, ans.error_message
     assert ans.repair_count == 1
@@ -139,7 +139,7 @@ def test_syntax_error_retries_and_recovers() -> None:
 def test_retry_is_capped_and_then_degrades() -> None:
     bad = "SELECT no_such_column FROM orders"
     client = ScriptedClient(bad)
-    ans = answer("各订单状态有多少订单？", client=client, persist=True)
+    ans = answer("各订单状态有多少订单？", client=client, persist=True, channel="test")
 
     assert not ans.exec_ok
     assert ans.error_type == "unknown_column"
@@ -152,7 +152,7 @@ def test_retry_is_capped_and_then_degrades() -> None:
 
 def test_write_attempt_is_blocked_without_retry() -> None:
     client = ScriptedClient("DELETE FROM orders")
-    ans = answer("删掉所有订单", client=client, persist=True)
+    ans = answer("删掉所有订单", client=client, persist=True, channel="test")
 
     assert ans.error_type == "guard_failed"
     assert client.calls == 1, "安全类拦截绝不能重试 —— 重试等于给模型第二次越权机会"

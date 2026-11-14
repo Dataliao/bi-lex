@@ -36,6 +36,8 @@ def write_trace(
     hit_entity_ids: list[int] | None,
     repair_count: int,
     normalized_hash: str | None = None,
+    channel: str = "api",
+    qid: str | None = None,
 ) -> None:
     try:
         with system_session() as s:
@@ -55,6 +57,8 @@ def write_trace(
                     token_out=token_out,
                     hit_entity_ids=hit_entity_ids,
                     repair_count=repair_count,
+                    channel=channel,
+                    qid=qid,
                 )
             )
     except Exception as exc:  # noqa: BLE001
@@ -91,14 +95,28 @@ def write_repair(
         log.error("repair_log 落库失败 trace_id={} err={}", trace_id, type(exc).__name__)
 
 
-def recent_traces(limit: int = 20) -> list[dict[str, Any]]:
+def recent_traces(
+    limit: int = 20,
+    channels: list[str] | None = None,
+    has_qid: bool | None = None,
+) -> list[dict[str, Any]]:
+    """最近痕迹。
+
+    过滤都在**数据库层**做而不是取回来再筛：否则前 20 条全是 pytest 记录时，
+    筛完就是空的，而真正的使用记录在更早的位置，`limit` 失去意义。
+
+    `has_qid` 区分回归题与自由提问 —— 比"拿问题文本去题库里反查"可靠，
+    因为同一句话既可能是题库题、也可能是用户手打的。
+    """
     with system_session() as s:
-        rows = (
-            s.query(QueryTrace)
-            .order_by(QueryTrace.id.desc())
-            .limit(limit)
-            .all()
-        )
+        query = s.query(QueryTrace)
+        if channels:
+            query = query.filter(QueryTrace.channel.in_(channels))
+        if has_qid is True:
+            query = query.filter(QueryTrace.qid.isnot(None))
+        elif has_qid is False:
+            query = query.filter(QueryTrace.qid.is_(None))
+        rows = query.order_by(QueryTrace.id.desc()).limit(limit).all()
         return [
             {
                 "trace_id": r.trace_id,
@@ -109,7 +127,11 @@ def recent_traces(limit: int = 20) -> list[dict[str, Any]]:
                 "error_type": r.error_type,
                 "row_count": r.row_count,
                 "latency_ms": r.latency_ms,
+                "token_in": r.token_in,
+                "token_out": r.token_out,
                 "snapshot_id": r.snapshot_id,
+                "channel": r.channel,
+                "qid": r.qid,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in rows

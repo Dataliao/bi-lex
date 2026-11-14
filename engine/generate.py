@@ -79,12 +79,84 @@ class Generation:
     llm: LLMResult | None
     prompt_chars: int
     layers: dict[str, int] = field(default_factory=dict)
+    # 本次**实际**送进模型的分块（含修复轮追加的错误反馈）。
+    # 页面要展示"注入了什么"，就不能拿诊断侧重新拼一遍 —— 重试后那一轮的内容不一样。
+    blocks: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "sql": self.sql, "insufficient": self.insufficient,
             "prompt_chars": self.prompt_chars, "layers": self.layers,
         }
+
+
+SYSTEM_PROMPT = SYSTEM_RULES + "\n\n" + DIALECT_RULES + "\n\n" + OUTPUT_RULES
+
+
+def _split_dictionary(block: str) -> list[dict[str, str]]:
+    """把命中知识块按 `【...】` 再切开，一块一个 label。
+
+    切分与还原必须字节等价：`"\\n\\n".join(...)` 拼回去要和原串一模一样，
+    否则"页面看到的 Prompt"与"模型收到的 Prompt"就不是同一份了。
+    """
+    out: list[dict[str, str]] = []
+    for part in block.split("\n\n【"):
+        text = part if part.startswith("【") else f"【{part}"
+        label = text.split("】", 1)[0].lstrip("【")
+        out.append({"label": label, "content": text})
+    return out
+
+
+def build_blocks(
+    question: str,
+    schema: dict[str, Any],
+    ctx: DictionaryContext,
+    history: list[str] | None = None,
+    *,
+    few_shot: list[tuple[str, str]] | None = None,
+    today: date | None = None,
+) -> list[dict[str, str]]:
+    """用户消息的分块列表。顺序即设计（见模块 docstring 五层）。
+
+    `build_messages` 只负责把 content 用空行拼起来；测试台要逐块展示与计量，
+    所以这里先产出结构，避免"页面另拼一份、与真实发送内容对不上"。
+    """
+    blocks: list[dict[str, str]] = [
+        {"label": "可用表结构", "content": render_schema(schema, ctx)},
+    ]
+
+    dict_block = render_dictionary(ctx)
+    if dict_block:
+        blocks.extend(_split_dictionary(dict_block))
+
+    time_block = render_time_block(question, today)
+    if time_block:
+        blocks.append({"label": "时间基准", "content": time_block})
+
+    if few_shot:
+        examples = [f"问：{q}\nSQL：{s}" for q, s in few_shot]
+        blocks.append(
+            {
+                "label": "示例",
+                "content": "【示例】（仅示范输出格式，不要照抄表名与条件）\n" + "\n\n".join(examples),
+            }
+        )
+
+    if history:
+        blocks.append(
+            {"label": "上一轮的错误反馈", "content": "【上一轮的错误反馈】\n" + "\n".join(f"- {h}" for h in history)}
+        )
+
+    blocks.append({"label": "问题", "content": f"【问题】\n{question}\n\n【SQL】"})
+    return blocks
+
+
+def assemble(blocks: list[dict[str, str]]) -> list[dict[str, str]]:
+    """分块 → [system, user]。拼接口径唯一，`build_messages` 与 `generate` 共用。"""
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(b["content"] for b in blocks)},
+    ]
 
 
 def build_messages(
@@ -97,30 +169,8 @@ def build_messages(
     today: date | None = None,
 ) -> list[dict[str, str]]:
     """返回 [system, user]。`layers` 记录每块字符数，用于盯 Prompt 体量（NFR-04）。"""
-    parts: list[str] = []
-    parts.append(render_schema(schema, ctx))
-
-    dict_block = render_dictionary(ctx)
-    if dict_block:
-        parts.append(dict_block)
-
-    time_block = render_time_block(question, today)
-    if time_block:
-        parts.append(time_block)
-
-    if few_shot:
-        examples = [f"问：{q}\nSQL：{s}" for q, s in few_shot]
-        parts.append("【示例】（仅示范输出格式，不要照抄表名与条件）\n" + "\n\n".join(examples))
-
-    if history:
-        parts.append("【上一轮的错误反馈】\n" + "\n".join(f"- {h}" for h in history))
-
-    parts.append(f"【问题】\n{question}\n\n【SQL】")
-
-    return [
-        {"role": "system", "content": SYSTEM_RULES + "\n\n" + DIALECT_RULES + "\n\n" + OUTPUT_RULES},
-        {"role": "user", "content": "\n\n".join(parts)},
-    ]
+    blocks = build_blocks(question, schema, ctx, history, few_shot=few_shot, today=today)
+    return assemble(blocks)
 
 
 def measure_layers(messages: list[dict[str, str]]) -> dict[str, int]:
@@ -165,7 +215,8 @@ def generate(
     few_shot: list[tuple[str, str]] | None = None,
     today: date | None = None,
 ) -> Generation:
-    messages = build_messages(question, schema, ctx, history, few_shot=few_shot, today=today)
+    blocks = build_blocks(question, schema, ctx, history, few_shot=few_shot, today=today)
+    messages = assemble(blocks)
     prompt_chars = sum(len(m["content"]) for m in messages)
     result = client.chat(messages)
     sql = extract_sql(result.text)
@@ -184,4 +235,5 @@ def generate(
         llm=result,
         prompt_chars=prompt_chars,
         layers=layers,
+        blocks=blocks,
     )

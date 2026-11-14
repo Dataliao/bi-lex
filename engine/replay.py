@@ -128,7 +128,7 @@ def replay(
     for g in golds:
         answers: list[Answer] = []
         for _ in range(max(repeat, 1)):
-            answers.append(answer(g.question, client=client, persist=True))
+            answers.append(answer(g.question, client=client, persist=True, channel="replay", qid=g.qid))
         last = answers[-1]
         token_total += sum(a.token_in + a.token_out for a in answers)
 
