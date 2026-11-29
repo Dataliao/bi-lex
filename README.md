@@ -1,100 +1,211 @@
-# bi-lex —— BI 业务词典自进化系统（重建版）
+<div align="center">
 
-> 依据《系统重构改造计划（推翻重做版·第二稿）》全量重建。
-> 旧仓库 `../bi-nl2sql-self-evolve/` 已冻结（tag `pre-rebuild`），只读参照，**不设兼容层、不双写**。
+# bi-lex
 
-## 当前进度
+**用中文提问，拿回结果表和一条可复核的只读 SQL**
 
-| 阶段 | 内容 | 状态 |
-| --- | --- | --- |
-| S0 | 证据冻结：34 题 v2、12 次运行留档、建库脚本、负结论原文 | ✅ |
-| S1 | 骨架 / 分层 / 一次建齐 21 表 / settings / llm 客户端 / `/healthz` | ✅ |
-| S2 | 纵切：一条链路贯通（画像→词典→检索→生成→执行→留痕） | ✅ |
-| S3 | 接入与结构采集（密文连接 / 连通自检 / 启动校验） | ✅ |
-| S4 | 画像与证据链（语义类型 / 命名特征 / 关系三闸 / 置信度 / 幂等） | ✅ |
-| S5 | 词典状态机 + 冷启动 candidate（六态 36 组合） | ✅（部分：变更集待 S8） |
-| S6 | 检索与对齐（AC + 向量 + 别名 + 消歧，Top-3 94.1%） | ✅ |
-| S7 | 生成 / 校验 / 修复 / 双路径（34 题门槛待统一回归） | ✅ 部分 |
-| S8 | 自进化闭环（信号 → 候选 → 回放 → 签署 → 回滚） | ✅ |
-| S9 | 时效巡检与审计（stale 降权不下架 / 双向追溯 / 审计只读） | ✅ |
-| S10 | 实验与回归（34 题门槛 / 三档判据效度 / 性能） | 下一步 |
-| S11 | 页面完整与演示 | ⬜ |
+词典驱动，不是模型驱动：先把库里真实长什么样讲清楚，再让模型写 SQL。
+
+[![Python](https://img.shields.io/badge/Python-3.11--3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-%E2%89%A50.115-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
+[![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
+[![tests](https://img.shields.io/badge/tests-319%20passing%20%2F%201%20known%20failing-yellow)](#测试)
+
+[快速开始](#快速开始) · [工作原理](#工作原理) · [配置](#配置) · [路线图](#路线图) · [设计文档](./NL2SQL项目技术报告_汇报版_2026-11-29.md)
+
+</div>
+
+---
+
+## 简介
+
+中文 NL2SQL 的失败大多不是语法错，而是**用户说法与库内表示对不上**：用户说「黑卡会员」，库里存的是「铂金会员」；说「上月」，模型自己用 `CURDATE()` 推，月末跨年就算错，而且错得不报错。
+
+bi-lex 的思路是在生成之前把这层差距补上——从业务库自动采集字段口径、枚举取值与 JOIN 路径，人工审核后物化成**不可变的知识快照**，检索命中后注入 Prompt。系统宁可认输（输出 `-- INSUFFICIENT_INFO`），也不编造枚举值和表名。
+
+适合的场景：内部 BI 取数、固定业务库的问答式报表。不适合：任意库即插即用、多轮复杂分析。
+
+## 特性
+
+- **口径与事实分离** — `biz_desc`（这列是什么）与 `usage_rule`（什么时候该过滤）是两个字段、两个 Prompt 区，避免把列级事实读成查询级条件。
+- **确定性召回** — 自研 AC 自动机做长串优先的精确匹配，向量只负责补召回；列值联动、关系拉入都是规则而非概率，同一问题两次检索结果完全一致。
+- **知识可发布不可变** — 词典序列化成冻结 JSON，内容哈希去重，生成列约束保证「最多一个当前版本」；切换快照等于换索引，不重启、不串味。
+- **关系只有一份** — 外键与推断边统一落在画像表，推断要过包含度、父列唯一性、竞争唯一性三道闸，再物化进发布快照。
+- **三层只读防护** — AST 守卫（单条 SELECT / 表白名单 / 禁库名限定）→ 只读事务 → 语句超时，任何一层单独都不够。
+- **失败分类修复** — 语法错与列不存在带错误原文重试；结果为空走**白名单换值**（只换库里真实存在的取值）；超时与无权限直接降级。
+- **每问留痕** — SQL、token、耗时、命中条目、修复动作全部落 `query_trace`，前端逐块展示「到底喂了什么」。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    Q["中文问题"] --> N["归一化<br/>时间 / 量词"]
+    N --> R["词典召回<br/>AC + 压缩扫描 + 向量"]
+    R --> C["上下文裁剪<br/>术语/取值/关系"]
+    C --> P["Prompt 装配<br/>结构 + 口径 + 时间基准"]
+    P --> G["生成 SQL"]
+    G --> V{"守卫"}
+    V -->|拦截| X["失败 / 重试"]
+    V -->|通过| E[("执行<br/>只读 + 超时")]
+    E -->|"空结果"| S["白名单换值"]
+    S --> E
+    E --> A["结果 + SQL + 痕迹"]
+    X --> G
+```
+
+1. **采集**：`profile` 只读扫描业务库，产出 11 张表的结构、127 列的事实、18 条通过三闸的关系。
+2. **建库**：`lexicon` 把事实灌成候选条目，人工放行后物化成发布快照。
+3. **问答**：`engine.pipeline` 一次跑完归一化、召回、生成、守卫、执行、修复，全程留痕。
+4. **进化**：投喂「问题 + 正确 SQL」，挖掘出术语 / 同义词 / 口径三类候选，逐条审核后上线。
 
 ## 快速开始
 
+### 环境要求
+
+- Python 3.11 – 3.12（用 [uv](https://docs.astral.sh/uv/) 管理依赖）
+- MySQL 8.x（业务库需事先存在，系统库可自动创建）
+- Node.js 20+（仅前端需要）
+
+### 1. 安装
+
 ```bash
-cp .env.example .env        # 填 LLM_MODEL / LLM_API_KEY / MYSQL_* 与 SYS_MYSQL_DATABASE
-uv venv --python 3.11 .venv
-uv pip install -e ".[dev]"
+git clone https://github.com/<your-name>/bi-lex.git
+cd bi-lex
 
-# 建表：启动服务时自动完成（缺表则按 词典/画像/运行 三类补齐，库不存在则先建空库）
-# 也可以手工执行：./.venv/Scripts/alembic.exe upgrade head
+uv sync              # 运行时依赖
+uv sync --extra dev  # 另加 pytest / locust
+```
 
-# 跑测试
-./.venv/Scripts/python.exe -m pytest
+### 2. 配置
 
-# 起服务（监听地址与端口取 .env 的 APP_HOST / APP_PORT）
-./.venv/Scripts/python.exe main.py
-# 等价写法：./.venv/Scripts/python.exe -m uvicorn api.main:app --port 5055
+```bash
+cp .env.example .env
+```
+
+最少填这五项：
+
+```ini
+MYSQL_DATABASE=your_business_db   # 业务库名，必须已存在
+MYSQL_USER=root
+MYSQL_PASSWORD=
+LLM_API_KEY=sk-xxx                # 任意 OpenAI 兼容端点
+LLM_MODEL=your-model-name         # 不写死模型名，必须显式配置
+```
+
+`SECRET_KEY` 一旦确定不要再改——数据源连接串用它加密，换了旧密文解不开。
+
+### 3. 启动
+
+```bash
+python main.py --check   # 先跑自检：连库 / 身份指纹 / 只读权限
+python main.py           # http://127.0.0.1:5055
+```
+
+启动会自动建库建表、校验「画像库 == 执行库」，并在首次运行时采集一次画像。
+
+### 4. 建知识
+
+```bash
+python tools/cli.py lexicon bootstrap   # 画像 → 词典条目（candidate）
+python tools/cli.py lexicon promote     # 开发期放行 candidate → active
+python tools/cli.py lexicon snapshot    # 物化发布快照并切指针
+```
+
+也可以直接调接口：`POST /api/lexicon/build`，`{"promote": true}`。改完条目**必须重建快照**才生效——快照是冻结的，读侧不查活表。
+
+### 5. 前端（可选）
+
+```bash
+cd lex-vue3
+npm install
+cp .env.example .env    # BI_LEX_API 指向后端
+npm run dev             # http://localhost:5173
+```
+
+`/` 是测试台（召回明细、真实 Prompt、SQL、结果、修复动作），`/review` 是知识审核台。生产构建用 `npm run build`，history 路由需要在服务器上配置 rewrite 到 `index.html`。
+
+### 验证
+
+```bash
 curl http://127.0.0.1:5055/healthz
 ```
 
-启动日志里带 `系统表` 关键字的几行就是建表结果，可直接判断库里有表还是没有：
+返回双库连通状态、身份指纹、模型是否配置、当前发布快照号（`null` 表示词典还没发布）。
+
+## 项目结构
 
 ```
-系统表检查：库=mysql:127.0.0.1:3306/bi_lex 应有 21 张（3 类：词典/画像/运行）
-系统表[词典] 8 张：已存在 0/8，缺失 8 张（lex_alias, ...）→ 自动创建
-系统表创建完成：新建 21 张（column_profile, ...）
-系统表就绪：21/21 张齐全（本次新建 21，失败 0）
+bi-lex/
+├─ api/          HTTP 层：routers（协议）/ services（用例）/ schemas（契约）
+├─ engine/       生成引擎：normalize · recall · context · generate · guard · execute · repair
+│  ├─ pipeline.py    唯一主链路
+│  └─ mining/        SQL 挖掘：digest → prompt → agent → validate → store
+├─ lexicon/      词典：AC 自动机 · 向量索引 · 发布快照 · 四态状态机
+├─ profile/      画像：采集 · 关系三闸 · 语义类型 · 身份自检
+├─ db/           数据层：11 张表的 ORM · 只读连接 · 建表自举
+├─ config/       唯一配置源
+├─ llm/          大模型唯一出口
+├─ tools/        CLI 与脚本
+├─ tests/        27 个文件 / 320 条用例
+├─ lex-vue3/     Vue3 前端
+└─ data/         运行时产物（logs / vector，均不入库）
 ```
 
-第二次启动则是 `系统表已存在：21/21 张齐全，跳过建表`。
-需要把 DDL 交给发布流程时，设 `DB_AUTO_INIT=false`，启动只检查不建表。
+`tests/test_layering.py` 会静态扫描 import 方向：`routers` 不得直接依赖 `db` / `engine`，新能力一律加在 `services`。
 
-表建好后紧接着是**冷启动画像**：一张 schema 快照都没有时自动采集一次
-（否则 `engine.pipeline` 第一步 `get_schema()` 就抛"还没有任何画像快照"）；
-已有快照则跳过，结构变更后要重采请手工跑 `profile run`：
+## 配置
 
-```
-画像为空，开始冷启动画像：源=business_v2
-画像完成 snapshot=1 表=11 列=127 关系=18(通过 18/18) 质量=1.0 复用=False
-冷启动画像完成：snapshot=1 表=11 列=127 关系通过 18/18 质量=1.0 复用=False
-```
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `5055` | 监听地址 |
+| `MYSQL_DATABASE` | 必填 | 业务库；执行、画像、口径文件都跟着它走 |
+| `SYS_MYSQL_DATABASE` | `bi_lex` | 系统库，11 张表 |
+| `DB_AUTO_INIT` | `true` | 缺表时按模型自动建表 |
+| `PROFILE_AUTO_INIT` | `true` | 无画像时启动自动采一次 |
+| `LLM_MODEL` / `LLM_BASE_URL` | 必填 / DashScope 兼容端点 | 模型名不写死 |
+| `EMBEDDING_MODEL` | 空 | 留空 = 只用 AC 精确召回 |
+| `MAX_ROWS` | `500` | 结果行数上限，同时写进强制 LIMIT |
+| `STATEMENT_TIMEOUT_MS` | `5000` | 语句级超时 |
+| `MAX_REPAIR_ATTEMPTS` | `2` | 带错误反馈重试上限 |
+| `SCHEMA_PRUNE_MIN_CHARS` | `6000` | 结构注入闸门：`<0` 不裁 / `=0` 总裁 / `>0` 按字符数 |
 
-同理可用 `PROFILE_AUTO_INIT=false` 关闭。词典与题库属于**内容**，放行要人判断，启动不自动做，
-换新机器跑一条命令补齐（全幂等，重复跑只打印"无变化"）：
+## 测试
 
 ```bash
-./.venv/Scripts/python.exe tools/cold_start.py              # 建表→画像→词典候选→放行→快照→别名→题库
-./.venv/Scripts/python.exe tools/cold_start.py --no-promote # 不放行（生产首次上线）
+pytest -q
 ```
 
-完成后 `/healthz` 的 `snapshot_id` 非 null，说明检索层真的能拿到条目。
-少了这一步的典型症状是：服务启动成功，但每个问题都答得像瞎猜。
+当前基线：**320 条 / 约 13 秒 / 1 条失败**。唯一红色是 `test_recall.py::test_alias_seed_hits_real_snapshot`——别名种子文件的路径还指向已删除的 `legacy/` 目录，属于路径未同步，检索逻辑本身正常。
 
-**也可以不敲命令**：前端测试台侧栏有「词典」卡（`GET /api/lexicon/status` + `POST /api/lexicon/build`），
-空词典会用警告色标出来，点「构建词典」跑的是同一个 `lexicon.build.build_lexicon`——
-与脚本、与 `--no-promote` 行为完全一致。接口同步执行（300 条约 4 秒），
-并发点两下第二下会拿到 409，不会重复跑状态迁移。
+测试直连真实系统库（会写 `query_trace` 与发布版本），没有做环境隔离，跑之前请确认连的是哪个库。
 
-## 目录
+## 路线图
 
-```
-config/      唯一配置源（模型名、阈值、库连接全部走配置，代码里不写死）
-llm/         大模型唯一出口（chat / chat_json，带 timeout + 重试 + token 计量）
-db/          base / 21 张表模型 / 会话 / 迁移
-profile/     画像（M1 采集 + M2 事实）：采集 → 事实 → 证据 → 服务
-lexicon/     词典（M3）：条目 / 别名 / 证据 / 版本 / 变更集 / 快照 / 指针 / 审计
-engine/      生成与执行（M4）：上下文渲染 / 生成 / 守卫 / 执行 / 修复 / 双路径
-api/         HTTP 层（路由只做协议转换，取数走 service.py）
-telemetry/   日志与痕迹
-tools/       命令行工具
-tests/       分层守卫 + 健康检查 + 无硬编码
-legacy/      冻结证据区（只读）
-docs/        设计约束表等
-```
+- [x] 画像 → 词典 → 召回 → 生成 → 守卫 → 执行的完整链路
+- [x] 挖掘 → 逐条审核 → 上线 → 重建发布的知识闭环
+- [x] 三层只读防护 + 五类错误分派修复 + 每问留痕
+- [ ] 别名种子迁入 `data/` 并按库名分文件（修掉那条红灯）
+- [ ] 口径知识按库外置：补 `data/rules/business_v2.json`
+- [ ] 守卫支持 CTE：`WITH t AS (...) SELECT ... FROM t` 目前会被误判为越权表
+- [ ] 在当前业务库上重跑准确率基线（结果集比对工具已就绪，缺题库与金标准）
+- [ ] API Key + 角色 + 审计表
+- [ ] Dockerfile 与 CI
 
-## 两条硬规矩
+## 已知限制
 
-1. **`docs/设计约束表.md` 是设计约束，不是建议。** 违反任一条等于重踩旧系统已经付过学费的坑。
-2. **`legacy/evidence/` 只读。** 一旦改写，S7 的退步门槛就失去基准。
+- **单进程**：AC / 向量 / 确定性索引都在进程内，构建锁是 `threading.Lock`，`--workers > 1` 会得到多份索引。
+- **无鉴权**：知识上线与词典构建都是匿名接口，定位是内网单人工具。
+- **不追求任意库可用**：知识是跟着业务库走的资产，换库需要重新采集与补充口径。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [技术报告（汇报版）](./NL2SQL项目技术报告_汇报版_2026-11-29.md) | 架构、七个关键设计决策、实测数据、边界 |
+| [技术报告（评审底稿）](./NL2SQL项目技术报告_2026-11-28.md) | 逐条问题清单与证据（部分路径已随精简失效） |
+| [前端说明](./lex-vue3/README.md) | 页面与设计取舍（接口清单早于精简，以本文为准） |
+
+## 说明
+
+个人项目，代码与文档仍在整理中；数据库结构、接口与配置项都可能变动。
