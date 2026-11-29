@@ -1,138 +1,61 @@
-"""痕迹落库。在线→离线的唯一通道，也是演化回路的原料。
+"""在线留痕：把一次问答写进 `query_trace`。
 
-写 trace 失败不允许影响问答结果 —— 但**必须**在日志里留下明显的错误等级，
-否则"痕迹断了"这件事会静默持续到某天发现演化没数据。
+三条纪律：
+
+1. **写失败不许影响回答**。留痕是旁路，不是主链路的一环 —— 一次 INSERT 挂掉就
+   让用户看不到已经算好的结果，是拿"可观测性"换"可用性"，不划算。所以这里只告警。
+2. **一次问答一条**。`trace_id` 唯一索引守着，重试与并发不会写出两条同一 request 的记录。
+3. **channel 必须可信**。页面问的是 `api`，脚本是 `cli`，pytest 是 `test`。
+   混在一起之后，"这个错是回归跑出来的还是用户真问出来的"就分不清了。
+
+不写 `repairs` 之外的东西：列级细节（哪个修复动作、换了什么值）跟着这一次问答走，
+旧版单独建 `repair_log` 表，现在挂在 `repairs` JSON 上 —— 少一张表，少一次 JOIN。
 """
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 
-from db.models import QueryTrace, RepairLog
+from db.models import QueryTrace
 from db.session import system_session
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
 
 
-def new_trace_id() -> str:
-    return str(uuid.uuid4())
-
-
-def write_trace(
-    *,
-    trace_id: str,
-    question: str,
-    path: str,
-    snapshot_id: int | None,
-    sql_text: str | None,
-    exec_ok: bool,
-    error_type: str | None,
-    row_count: int | None,
-    latency_ms: int,
-    token_in: int | None,
-    token_out: int | None,
-    hit_entity_ids: list[int] | None,
-    repair_count: int,
-    normalized_hash: str | None = None,
-    channel: str = "api",
-    qid: str | None = None,
-) -> None:
+def write_trace(answer: Any) -> bool:
+    """把 `Answer` 落成一条痕迹。返回是否写入成功（失败不抛）。"""
     try:
         with system_session() as s:
             s.add(
                 QueryTrace(
-                    trace_id=trace_id,
-                    question=question,
-                    normalized_hash=normalized_hash,
-                    path=path,
-                    snapshot_id=snapshot_id,
-                    sql_text=sql_text,
-                    exec_ok=exec_ok,
-                    error_type=error_type,
-                    row_count=row_count,
-                    latency_ms=latency_ms,
-                    token_in=token_in,
-                    token_out=token_out,
-                    hit_entity_ids=hit_entity_ids,
-                    repair_count=repair_count,
-                    channel=channel,
-                    qid=qid,
+                    trace_id=answer.trace_id,
+                    question=answer.question,
+                    normalized_hash=answer.normalized_hash or None,
+                    path=answer.path,
+                    snapshot_id=answer.snapshot_id,
+                    sql_text=answer.sql,
+                    exec_ok=bool(answer.exec_ok),
+                    error_type=answer.error_type,
+                    error_message=answer.error_message,
+                    row_count=len(answer.rows),
+                    latency_ms=answer.latency_ms,
+                    token_in=answer.token_in,
+                    token_out=answer.token_out,
+                    hit_entity_ids=list(answer.hit_entity_ids),
+                    repair_count=answer.repair_count,
+                    repairs=list(answer.repairs) or None,
+                    insufficient=bool(answer.insufficient),
+                    prompt_chars=answer.prompt_chars,
+                    channel=answer.channel,
+                    qid=answer.qid,
                 )
             )
-    except Exception as exc:  # noqa: BLE001
-        log.error("trace 落库失败 trace_id={} err={}", trace_id, type(exc).__name__)
-
-
-def write_repair(
-    *,
-    trace_id: str,
-    attempt: int,
-    error_type: str,
-    action: str,
-    before_sql: str | None,
-    after_sql: str | None,
-    whitelist_hit: bool,
-    detail: dict[str, Any] | None = None,
-) -> None:
-    """修复动作落库。**失败也要落** —— "决定不修"同样是决策，不记就永远不知道为什么错。"""
-    try:
-        with system_session() as s:
-            s.add(
-                RepairLog(
-                    trace_id=trace_id,
-                    attempt=attempt,
-                    error_type=error_type[:32],
-                    action=action[:32],
-                    before_sql=before_sql,
-                    after_sql=after_sql,
-                    whitelist_hit=whitelist_hit,
-                    detail=detail,
-                )
-            )
-    except Exception as exc:  # noqa: BLE001
-        log.error("repair_log 落库失败 trace_id={} err={}", trace_id, type(exc).__name__)
-
-
-def recent_traces(
-    limit: int = 20,
-    channels: list[str] | None = None,
-    has_qid: bool | None = None,
-) -> list[dict[str, Any]]:
-    """最近痕迹。
-
-    过滤都在**数据库层**做而不是取回来再筛：否则前 20 条全是 pytest 记录时，
-    筛完就是空的，而真正的使用记录在更早的位置，`limit` 失去意义。
-
-    `has_qid` 区分回归题与自由提问 —— 比"拿问题文本去题库里反查"可靠，
-    因为同一句话既可能是题库题、也可能是用户手打的。
-    """
-    with system_session() as s:
-        query = s.query(QueryTrace)
-        if channels:
-            query = query.filter(QueryTrace.channel.in_(channels))
-        if has_qid is True:
-            query = query.filter(QueryTrace.qid.isnot(None))
-        elif has_qid is False:
-            query = query.filter(QueryTrace.qid.is_(None))
-        rows = query.order_by(QueryTrace.id.desc()).limit(limit).all()
-        return [
-            {
-                "trace_id": r.trace_id,
-                "question": r.question,
-                "path": r.path,
-                "sql": r.sql_text,
-                "exec_ok": r.exec_ok,
-                "error_type": r.error_type,
-                "row_count": r.row_count,
-                "latency_ms": r.latency_ms,
-                "token_in": r.token_in,
-                "token_out": r.token_out,
-                "snapshot_id": r.snapshot_id,
-                "channel": r.channel,
-                "qid": r.qid,
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-            }
-            for r in rows
-        ]
+        return True
+    except Exception as exc:  # noqa: BLE001  留痕是旁路，绝不因为写不进去而丢掉回答
+        log.warning(
+            "留痕写入失败（本次问答结果仍会正常返回）：{}: {}",
+            type(exc).__name__,
+            exc,
+        )
+        return False

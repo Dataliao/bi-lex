@@ -1,20 +1,23 @@
-"""系统表自举：启动时按业务分类检查并补齐知识库表（21 张）。
+"""系统表自举：启动时按业务分类检查并补齐知识库表（11 张：词典 5 + 画像 5 + 运行 1）。
 
 要解决的问题：`profile.source.assert_ready()` 的第一条查询就是 `data_source`。
 表不存在时它抛 `Table 'bi_lex.data_source' doesn't exist` —— 看起来像代码 bug，
 实际是"库/表还没建"。把建表提到自检之前，首次启动就能直接跑通，
 剩下的报错才是真故障。
 
-为什么走 alembic 而不是 `Base.metadata.create_all()`：
-`lex_audit` 的只读约束是**触发器**（迁移 a7c1f2b90d34）。`create_all` 只建表、不建触发器，
-两者都会让 `CREATE TABLE` 成功，但 `create_all` 建出来的库能 UPDATE/DELETE 审计表 ——
-这是静默失效，比报错难查得多（S9 验收③）。
+建表方式：按 `db/models` 的 ORM 声明生成 CREATE TABLE 语句并执行
+（`Base.metadata.create_all(checkfirst=True)`）。表清单也从模型反推，
+所以"模型加了表、自举漏了表"不会发生。
+
+明确的代价：没有版本戳，也就没有增量迁移能力 —— `create_all` 对**已存在**的表只跳过、
+不补列。模型给旧表加列时，这里不会替你把列加上，需要手工 `ALTER TABLE`。
+换来的是没有迁移目录、没有脚本链，空库首次启动一次到位。
 
 日志口径（方便用日志判断"到底有没有系统表"）：
-    系统表检查：库=mysql:127.0.0.1:3306/bi_lex 应有 21 张（词典/画像/运行 三类）
-    系统表[词典] 8 张：已存在 0/8，缺失 8 张 → 自动创建
-    系统表创建完成：新建 21 张 / 已存在 0 张 / 失败 0 张
-    系统表就绪：21/21 张齐全
+    系统表检查：库=mysql:127.0.0.1:3306/bi_lex 应有 11 张（词典/画像/运行 三类）
+    系统表[词典] 5 张：已存在 0/5，缺失 5 张 → 自动创建
+    系统表创建完成：新建 11 张 / 已存在 0 张 / 失败 0 张
+    系统表就绪：11/11 张齐全
 """
 
 from __future__ import annotations
@@ -27,20 +30,19 @@ from typing import Callable
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.pool import NullPool
 
-import db  # noqa: F401  触发全部模型注册（registry 里才拿得到 21 张表）
-from config.settings import PROJECT_ROOT, settings
+import db  # noqa: F401  触发全部模型注册（registry 里才拿得到全部表）
+from config.settings import settings
 from db.session import get_system_engine
 from telemetry.logger import get_logger
 
 log = get_logger(__name__)
 
-MIGRATIONS_DIR = PROJECT_ROOT / "db" / "migrations"
 
 # 业务分类：键与 `db/models/*.py` 的模块名一一对应，新增模型文件不必再改这里。
 GROUP_LABELS = OrderedDict(
     [
-        ("lexicon", "词典"),
-        ("profile", "画像"),
+        ("lex", "词典"),
+        ("prof", "画像"),
         ("run", "运行"),
     ]
 )
@@ -110,7 +112,9 @@ class BootstrapReport:
 # 表清单：从 ORM 声明反推，避免"模型加了表、自举漏了表"
 # --------------------------------------------------------------------------
 def table_groups() -> "OrderedDict[str, list[str]]":
-    """按业务分类归集系统表名。分组依据是模型所在模块，不是手写清单。"""
+    """按业务分类归集系统表名。分组依据是模型所在模块，不是手写清单。
+
+    """
     buckets: dict[str, list[str]] = {}
     for mapper in db.Base.registry.mappers:
         cls = mapper.class_
@@ -171,47 +175,19 @@ def _ensure_database() -> bool:
 
 
 # --------------------------------------------------------------------------
-# 建表：走 alembic，表 + 触发器 + 版本戳一次到位
+# 建表：直接执行模型生成的 CREATE TABLE（已存在的表跳过）
 # --------------------------------------------------------------------------
-def _alembic_upgrade() -> None:
-    from alembic import command
-    from alembic.config import Config
+def _create_tables(engine: Engine) -> None:
+    """按 ORM 声明建表。`checkfirst=True`：逐表判断，已存在的不动。
 
-    if not MIGRATIONS_DIR.exists():
-        raise SystemTableError(f"找不到迁移目录：{MIGRATIONS_DIR}")
-
-    # 故意不加载 alembic.ini：env.py 会对它跑 fileConfig(disable_existing_loggers=True)，
-    # 那会把 uvicorn 的 logger 一起关掉 —— 服务起来后访问日志全没了，很难发现是建表引起的。
-    cfg = Config()
-    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
-    command.upgrade(cfg, "head")
+    不用 `tables=[...]` 白名单：metadata 里就是这 11 张，传白名单只是把同一份清单
+    抄第二遍，将来多一张模型就会悄悄漏建。
+    """
+    db.Base.metadata.create_all(engine, checkfirst=True)
 
 
 def _existing_tables(engine: Engine) -> set[str]:
     return set(inspect(engine).get_table_names())
-
-
-def _revision_gap(engine: Engine) -> tuple[str, str] | None:
-    """系统库的 alembic 版本是否落后于代码。返回 `(当前, head)`；齐平或读不到返回 None。
-
-    只查不升：表齐但版本落后意味着**缺列/缺触发器**（例如本次迁移新增的 query_trace.channel），
-    这种库"看着能跑"，报错要等到某条 SQL 才炸。升级动作留给用户，日志里把命令写清楚。
-    """
-    try:
-        from alembic.config import Config
-        from alembic.script import ScriptDirectory
-
-        cfg = Config()
-        cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
-        head = ScriptDirectory.from_config(cfg).get_current_head()
-        with engine.connect() as conn:
-            row = conn.execute(text("select version_num from alembic_version")).first()
-        current = str(row[0]) if row else ""
-        if current and head and current != head:
-            return current, str(head)
-    except Exception:  # noqa: BLE001  版本表缺失/多 head 分支等都不该挡住启动
-        return None
-    return None
 
 
 def _identity(engine: Engine) -> str:
@@ -246,13 +222,13 @@ def _log_groups(groups: "OrderedDict[str, GroupState]", auto_init: bool) -> None
 def ensure_system_tables(
     *,
     engine: Engine | None = None,
-    upgrade: Callable[[], None] | None = None,
+    create: Callable[[], None] | None = None,
 ) -> BootstrapReport:
     """检查并补齐系统表，返回结构化结果（日志已按分类打好）。
 
     参数：
     - `engine`：注入的引擎（测试用）。不传则用 settings 里的系统库。
-    - `upgrade`：注入的建表动作（测试用）。不传则跑 alembic upgrade head。
+    - `create`：注入的建表动作（测试用）。不传则按模型执行 CREATE TABLE。
 
     库不可达 / 无建表权限 / 建完仍缺失 → 抛 `SystemTableError`。
     带病启动的代价是后面每个阶段都要重新查一遍"到底是表没建还是代码错了"。
@@ -301,15 +277,6 @@ def ensure_system_tables(
     _log_groups(groups, auto_init)
 
     if not missing_before:
-        if owned:
-            gap = _revision_gap(engine)
-            if gap:
-                log.warning(
-                    "系统表版本落后：alembic {} → head {}。表齐但可能缺列/缺触发器，"
-                    "执行 `alembic upgrade head` 后再启动",
-                    gap[0],
-                    gap[1],
-                )
         log.info("系统表已存在：{}/{} 张齐全，跳过建表", len(expected), len(expected))
         return BootstrapReport(
             database=identity,
@@ -340,9 +307,9 @@ def ensure_system_tables(
         )
 
     log.info("系统表缺失 {} 张，开始建表：{}", len(missing_before), ", ".join(missing_before))
-    run_upgrade = upgrade or _alembic_upgrade
+    run_create = create or (lambda: _create_tables(engine))
     try:
-        run_upgrade()
+        run_create()
     except SystemTableError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -357,9 +324,9 @@ def ensure_system_tables(
 
     if remaining:
         log.error(
-            "系统表创建后仍缺失 {} 张：{}。"
-            "常见原因：表被手工删过但 alembic_version 仍停在 head，"
-            "upgrade 认为无事可做 —— 手工重建这几张表，或 alembic downgrade -1 后重新 upgrade",
+            "系统表创建后仍缺失 {} 张：{}。常见原因：账号无 CREATE 权限、"
+            "外键依赖的父表被跳过，或建表语句被库静默丢弃 —— 看上面的创建异常，"
+            "或手工执行 db/models 对应模型的 CREATE TABLE",
             len(remaining),
             ", ".join(remaining),
         )

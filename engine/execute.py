@@ -19,17 +19,9 @@ from telemetry.logger import get_logger
 
 log = get_logger(__name__)
 
-ERROR_TYPES = (
-    "syntax_error",      # 1064 语法
-    "unknown_column",    # 1054 列不存在
-    "unknown_table",     # 1146 表不存在
-    "ambiguous_column",  # 1052 列歧义
-    "group_by_error",    # 1055 ONLY_FULL_GROUP_BY
-    "timeout",
-    "permission",
-    "empty_result",
-    "other",
-)
+# 错误码取值（syntax_error / unknown_column / timeout / permission / empty_result / other ...）
+# 的**权威定义在 `engine/repair.py` 的决策表**：那里每个错误码都对应一种处置方式。
+# 本模块只负责把数据库异常归类成这些码，不再另存一份清单。
 
 
 @dataclass

@@ -1,7 +1,7 @@
 """别名种子与别名状态对齐。
 
 这两件事必须成对出现，原因是一个**已经踩过**的坑：
-`load_alias_seed` 过去是直接 `session.add(LexAlias(...))`，没写 `status` ——
+`load_alias_seed` 过去是直接 `session.add(Alias(...))`，没写 `status` ——
 列默认值是 `candidate`，而 `load_snapshot` 只收 `RETRIEVABLE`（active/validating/stale）。
 结果是别名在库里查得到、在检索里看不见，表现为"明明灌了别名却召回不到"。
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from db.models import LexAlias, LexAudit, LexEntity
+from db.models import Alias, Entry
 from db.session import system_session
 from lexicon.state import RETRIEVABLE
 from telemetry.logger import get_logger
@@ -50,23 +50,23 @@ def load_alias_seed(path: Path | None = None) -> int:
             if not canonical:
                 continue
             entity = (
-                s.query(LexEntity)
-                .filter(LexEntity.entity_type == "value")
-                .filter(LexEntity.name.endswith(f"={canonical}"))
+                s.query(Entry)
+                .filter(Entry.entity_type == "value")
+                .filter(Entry.name.endswith(f"={canonical}"))
                 .first()
             )
             if entity is None:
                 missing += 1
                 continue
             exists = (
-                s.query(LexAlias)
-                .filter_by(entity_id=entity.id, alias=alias, alias_type="value")
+                s.query(Alias)
+                .filter_by(entry_id=entity.id, alias=alias, alias_type="value")
                 .one_or_none()
             )
             if exists is None:
                 s.add(
-                    LexAlias(
-                        entity_id=entity.id,
+                    Alias(
+                        entry_id=entity.id,
                         alias=alias,
                         alias_type="value",
                         weight=1.0,
@@ -89,8 +89,8 @@ def align_alias_status() -> int:
     fixed = 0
     with system_session() as s:
         rows = s.execute(
-            select(LexAlias.id, LexAlias.status, LexEntity.status).join(
-                LexEntity, LexEntity.id == LexAlias.entity_id
+            select(Alias.id, Alias.status, Entry.status).join(
+                Entry, Entry.id == Alias.entry_id
             )
         ).all()
 
@@ -98,18 +98,11 @@ def align_alias_status() -> int:
             target = "active" if entity_status in RETRIEVABLE else "deprecated"
             if alias_status == target:
                 continue
-            s.get(LexAlias, alias_id).status = target
+            s.get(Alias, alias_id).status = target
             fixed += 1
 
         if fixed:
-            s.add(
-                LexAudit(
-                    actor="alias-align",
-                    action="alias_status_align",
-                    target="lex_alias",
-                    payload={"fixed": fixed, "rule": "alias 跟随 entity 状态"},
-                )
-            )
+            log.info("别名状态修正 {} 条（跟随条目状态）", fixed)
 
     if fixed:
         log.info("别名状态对齐：修正 {} 条（跟随实体状态）", fixed)

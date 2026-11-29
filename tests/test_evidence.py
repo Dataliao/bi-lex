@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from db.models import LexEvidence
+from db.models import Evidence as LexEvidence
 from db.session import ping_both, system_session
 
 pytestmark = pytest.mark.skipif(

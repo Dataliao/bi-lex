@@ -31,23 +31,32 @@ class Settings(BaseSettings):
     # HTTP 服务监听地址。放配置而不是写死在 main.py：容器/局域网演示要改的只是环境变量。
     app_host: str = "127.0.0.1"
     app_port: int = 5055
+    # 前后端分离部署时允许的来源，逗号分隔；置空 = 不启用 CORS（同源托管/仅本机代理）。
+    # 保持字符串类型：pydantic-settings 会先按 JSON 解析复杂类型再交给校验器。
+    app_cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # 加密 data_source.uri_secret 的密钥。未配置时退化为进程内随机密钥（重启后旧密文不可解，
     # 会明确报错而不是解出乱码），因此正式环境必须显式配置。
     secret_key: SecretStr = SecretStr("")
     data_dir: Path = PROJECT_ROOT / "data"
 
     # ---------- 业务库（执行侧） ----------
+    # 库名**不设默认值**：代码里写死一个库名，换库那天就变成"配置改了、代码还在连旧库"
+    # 的静默错位 —— 生成与执行用的不是同一套表，报错还长得像正常结果。
+    # 库名的唯一出口是 `business_db_name`，缺失时明确抛 ConfigError。
     db_uri: str = ""
     mysql_host: str = "127.0.0.1"
     mysql_port: int = 3306
     mysql_user: str = "root"
     mysql_password: SecretStr = SecretStr("")
-    mysql_database: str = "business_v2"
+    mysql_database: str = ""
+
+    # 口径规则文件。留空 = `data/rules/<业务库名>.json`（跟着库走，换库换文件）。
+    rules_file: str = ""
 
     # ---------- 系统库（21 张表所在，独立于业务库） ----------
     sys_db_uri: str = ""
     sys_mysql_database: str = "bi_lex"
-    # 启动时若缺系统表则自动建表（走 alembic，含审计只读触发器）。库不存在时先建空库。
+    # 启动时若缺系统表则自动建表（按模型执行 CREATE TABLE）。库不存在时先建空库。
     # 设 false 降级为"只检查、不建表"：建表属于 DDL，生产环境常由发布流程统一执行。
     db_auto_init: bool = True
 
@@ -60,7 +69,6 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr = SecretStr("")
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_model: str = ""  # 必填于调用时；不在代码里给默认模型名
-    llm_transport: str = "auto"  # auto | openai_compat | native
     llm_timeout_s: float = 180.0
     llm_max_retries: int = 3
     llm_temperature: float = 0.0
@@ -74,9 +82,6 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     embedding_dimension: int = 1024
     vector_dir: Path = PROJECT_ROOT / "data" / "vector"
-    top_k_vector: int = 8
-    top_k_daac: int = 20
-    score_threshold: float = 0.35
 
     # ---------- SQL 防护 ----------
     max_rows: int = 500
@@ -87,24 +92,6 @@ class Settings(BaseSettings):
     # ---------- Schema 注入 ----------
     schema_prune_min_chars: int = 6000  # 0=总是裁剪  -1=从不裁剪
 
-    # ---- 时效与巡检（S9）----
-    freshness_warn_days: int = 90      # 超过 → 降权第一档
-    freshness_stale_days: int = 180    # 超过 → 标记 stale（仍留在召回池，权重更低）
-    freshness_decay_warn: float = 0.85
-    freshness_decay_stale: float = 0.6
-    patrol_enabled: bool = False       # 默认关：开发/测试不该被定时任务打扰
-    patrol_hour: int = 3
-    patrol_min_hits: int = 5           # 命中次数少于它不评估"改写率"（样本太小）
-    patrol_rewrite_rate: float = 0.3   # 命中后仍失败的占比超它 → 进复核队列
-    schema_include_comment: bool = False
-    # 逗号分隔的「表.字段」名单。**保持字符串类型**：pydantic-settings 会先按 JSON
-    # 解析复杂类型再交给校验器，写成 list[str] 会让 .env 里的逗号串直接报错。
-    schema_comment_whitelist: str = ""
-
-    # ---------- 演化 ----------
-    replay_subset_max: int = 40
-    snapshot_full_recheck_every: int = 10
-
     @field_validator("llm_temperature")
     @classmethod
     def _temp_range(cls, v: float) -> float:
@@ -113,10 +100,28 @@ class Settings(BaseSettings):
         return v
 
     @property
-    def comment_whitelist(self) -> list[str]:
-        return [x.strip() for x in self.schema_comment_whitelist.split(",") if x.strip()]
+    def cors_origins(self) -> list[str]:
+        """CORS 白名单。空串=不启用（同源部署时不需要，也避免放开成 `*`）。"""
+        return [x.strip() for x in self.app_cors_origins.split(",") if x.strip()]
 
     # ---------- 派生 ----------
+    @property
+    def business_db_name(self) -> str:
+        """当前业务库名：执行、画像、口径文件、日志全部从这里取，别处不再各自解析。
+
+        `DB_URI` 优先（带方言/参数时用它），否则取 `MYSQL_DATABASE`。两者都没有就抛 ——
+        "连到 server 但没选库"会让后续每条 SQL 都报 `No database selected`，
+        那个报错离真正的原因隔了三层。
+        """
+        if self.db_uri:
+            return _from_uri(self.db_uri).database or ""
+        name = self.mysql_database.strip()
+        if not name:
+            raise ConfigError(
+                "未配置业务库名：在 .env 设置 MYSQL_DATABASE（或用 DB_URI 给完整连接串）"
+            )
+        return name
+
     @property
     def business_db_url(self) -> URL:
         if self.db_uri:
@@ -127,7 +132,7 @@ class Settings(BaseSettings):
             password=self.mysql_password.get_secret_value(),
             host=self.mysql_host,
             port=self.mysql_port,
-            database=self.mysql_database,
+            database=self.business_db_name,
             query={"charset": "utf8mb4"},
         )
 

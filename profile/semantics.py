@@ -10,17 +10,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-SEMANTIC_TYPES = (
-    "identifier",  # 主键 / 外键
-    "amount",      # 金额、价格、费用
-    "quantity",    # 件数、库存、次数
-    "time",        # 日期、时间戳
-    "boolean",     # 是/否
-    "enum",        # 小基数字符串/整型，带业务含义
-    "rate",        # 比率、占比
-    "text",        # 名称、描述、地址
-)
-
 AMOUNT_TOKENS = ("amount", "price", "fee", "cost", "total", "paid", "refund", "balance", "salary", "revenue")
 QUANTITY_TOKENS = ("quantity", "qty", "count", "num", "stock", "times", "item_count", "score")
 TIME_TOKENS = ("date", "time", "at", "created", "updated", "start", "end", "expire")
@@ -65,6 +54,10 @@ def classify_semantic_type(
     comment: str = "",
 ) -> str:
     """按"主键/外键 → 时间 → 布尔 → 金额 → 数量 → 比率 → 枚举 → 文本"的优先级判一次。
+
+    输出取值只有 8 个（写进 `column_profile.semantic_type`）：
+    `identifier`（主键/外键）、`time`、`boolean`、`amount`、`rate`、`quantity`、
+    `enum`（小基数且带业务注释）、`text`。
 
     顺序有讲究：`order_date` 同时命中 time，`is_active` 同时是 tinyint，
     先判更具体的语义能避免被宽泛规则吃掉。

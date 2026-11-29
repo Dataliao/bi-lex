@@ -12,18 +12,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from config.settings import settings
 from lexicon.store import SnapshotBundle, load_snapshot
 from telemetry.logger import get_logger
+
+if TYPE_CHECKING:  # 只为类型注解：运行期由函数体内延迟导入，避免与 engine.recall 互相导入
+    from engine.recall import RecallResult
 
 log = get_logger(__name__)
 
 MAX_TERM_HITS = 12
 MAX_VALUE_HITS = 8
 MAX_RELATION_HITS = 8
-MAX_ENTITIES = 30
 
 
 @dataclass
@@ -48,29 +50,41 @@ class DictionaryContext:
 def retrieve(
     question: str, bundle: SnapshotBundle | None = None, *, use_vector: bool = True
 ) -> DictionaryContext:
-    """AC 精确召回 + 向量补召回（S6）。
+    """只取上下文（主链路的用法）。
 
     索引与集合都按 `snapshot_id` 隔离并缓存在进程内：
     切快照 = 换 id = 换索引，不需要重启，也不会读到旧知识（S6 验收④）。
     """
-    from engine.recall import recall
+    return recall_context(question, bundle, use_vector=use_vector)[1]
+
+
+def recall_context(
+    question: str, bundle: SnapshotBundle | None = None, *, use_vector: bool = True
+) -> tuple[RecallResult, DictionaryContext]:
+    """召回一次，同时给出「原始命中」与「裁剪后进 Prompt 的上下文」。
+
+    为什么要有这个双返回版本：测试台既要展示召回池（`hits`），又要展示真正注入的条数
+    （`ctx`）。过去它先 `recall()` 再 `retrieve()`（内部又 `recall()`），
+    等于每次诊断白跑两遍向量检索 + 两遍词典查询 —— 结果还是一样的。
+    """
+    from engine.recall import RecallResult, recall
 
     bundle = bundle or load_snapshot()
     if bundle is None:
         log.warning("词典快照为空，本轮按无词条处理")
-        return DictionaryContext(snapshot_id=-1)
+        return RecallResult(), DictionaryContext(snapshot_id=-1)
 
     result = recall(question, bundle, use_vector=use_vector)
+    return result, build_context(result, bundle.snapshot_id)
 
-    terms = result.by_type("term")[:MAX_TERM_HITS]
-    values = result.by_type("value")[:MAX_VALUE_HITS]
-    relations = result.by_type("relation")[:MAX_RELATION_HITS]
 
+def build_context(result: RecallResult, snapshot_id: int) -> DictionaryContext:
+    """把召回结果裁剪成"进 Prompt 的那一份"（每类都有条数上限，见 MAX_*_HITS）。"""
     return DictionaryContext(
-        snapshot_id=bundle.snapshot_id,
-        terms=terms,
-        values=values,
-        relations=relations,
+        snapshot_id=snapshot_id,
+        terms=result.by_type("term")[:MAX_TERM_HITS],
+        values=result.by_type("value")[:MAX_VALUE_HITS],
+        relations=result.by_type("relation")[:MAX_RELATION_HITS],
         candidates=[
             {
                 "table": c.table, "column": c.column, "value": c.value,
@@ -223,8 +237,15 @@ def render_dictionary(ctx: DictionaryContext) -> str:
         if child and parent:
             rel_lines.append(f"- {child[0]}.{child[1]} = {parent[0]}.{parent[1]}")
 
-    rules = [f"- {it['table']}.{it['column']}：{it['usage_rule']}"
-             for it in ctx.terms + ctx.values if it.get("usage_rule")]
+    # 口径规则可能挂在列上，也可能挂在表级条目上（无 column）。
+    # 表级条目直接写自己的名字，否则会渲染成 `categories.None：…`。
+    rules = []
+    for it in ctx.terms + ctx.values:
+        rule = it.get("usage_rule")
+        if not rule:
+            continue
+        where = f"{it['table']}.{it['column']}" if it.get("column") else (it.get("name") or "")
+        rules.append(f"- {where}：{rule}")
 
     blocks: list[str] = []
     if facts:
@@ -234,7 +255,10 @@ def render_dictionary(ctx: DictionaryContext) -> str:
     if rel_lines:
         blocks.append("【关联关系】（JOIN 用）\n" + "\n".join(rel_lines))
     if rules:
-        blocks.append("【筛选口径】（只有问题明确提到时才使用）\n" + "\n".join(rules))
+        blocks.append(
+            "【筛选口径】（字段有多个近义列时按此选；只在问题涉及该口径时使用，"
+            "不要据此为整条查询追加过滤条件）\n" + "\n".join(rules)
+        )
     if ctx.candidates:
         cand = [
             f"- {c['table']}.{c['column']}：最接近的实际取值是 '{c['value']}'"

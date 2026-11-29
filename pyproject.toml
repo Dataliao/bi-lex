@@ -15,7 +15,6 @@ dependencies = [
     "sqlglot>=26.0",
     "loguru>=0.7",
     "python-dotenv>=1.0",
-    "apscheduler>=3.10",
     "chromadb>=0.5.20",
     "sqlalchemy>=2.1.8",
 ]

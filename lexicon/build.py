@@ -26,10 +26,11 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from db.models import LexAlias, LexEntity
+from db.models import Alias, Entry
 from db.session import system_session
 from lexicon.alias_seed import align_alias_status, load_alias_seed
 from lexicon.bootstrap import bootstrap_from_profile
+from lexicon.rules_seed import load_rule_seed
 from lexicon.store import build_snapshot, promote_all
 from telemetry.logger import get_logger
 
@@ -74,8 +75,8 @@ class BuildReport:
 
 def _row_counts() -> tuple[int, int]:
     with system_session() as s:
-        entities = s.scalar(select(func.count()).select_from(LexEntity)) or 0
-        aliases = s.scalar(select(func.count()).select_from(LexAlias)) or 0
+        entities = s.scalar(select(func.count()).select_from(Entry)) or 0
+        aliases = s.scalar(select(func.count()).select_from(Alias)) or 0
         return int(entities), int(aliases)
 
 
@@ -101,6 +102,10 @@ def build_lexicon(
         entities_before, aliases_before = _row_counts()
 
         bootstrap_from_profile(schema_id)
+        # 口径规则必须排在 `promote_all` 之前：它给已有条目补 usage_rule，
+        # 补完一起走状态机，才能保证"进了快照的规则一定是放行过的"。
+        # 别名在这里只是 candidate，随后的 `align_alias_status` 会跟着父条目一起放行。
+        rules_added = load_rule_seed()
         promoted = promote_all(reason=reason) if promote else 0
         aliases_added = load_alias_seed()
         alias_fixed = align_alias_status()
@@ -119,11 +124,12 @@ def build_lexicon(
             promote_requested=promote,
         )
         log.info(
-            "词典构建完成：快照={} 条目={} 新建={} 放行={} 别名+{} 别名修正={} 耗时={}ms",
+            "词典构建完成：快照={} 条目={} 新建={} 放行={} 规则+{} 别名+{} 别名修正={} 耗时={}ms",
             report.snapshot_id,
             report.entity_count,
             report.created,
             report.promoted,
+            rules_added,
             report.aliases_added,
             report.alias_fixed,
             report.duration_ms,

@@ -11,7 +11,12 @@ from __future__ import annotations
 import pytest
 
 from config.settings import settings
-from profile.coldstart import ColdStartError, ensure_profile
+from profile.coldstart import (
+    ColdStartError,
+    _latest_snapshot_id,
+    _snapshot_counts,
+    ensure_profile,
+)
 
 
 class _FakeResult:
@@ -96,3 +101,18 @@ def test_report_serializable() -> None:
         "tables", "columns", "relations_total", "relations_passed", "quality", "reused",
     }
     assert payload["source"]
+
+
+def test_skip_reports_real_snapshot_size() -> None:
+    """跳过分支必须报出真实规模。
+
+    这里曾经因为类名写错（用了早已改名的 `SchemaSnapshot`）恒返回 (0, 0)，
+    异常又被 `debug` 级别吞掉 —— 启动日志上"表=0 列=0"看起来完全正常，
+    实际是"读不到"。测试只断言跳过与 id，于是这个假数字一路活到了线上日志里。
+    """
+    latest = _latest_snapshot_id()
+    if not latest:
+        pytest.skip("库里还没有画像快照")
+    tables, columns = _snapshot_counts(latest)
+    assert tables > 0
+    assert columns > 0

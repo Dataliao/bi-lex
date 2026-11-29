@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -127,10 +126,15 @@ def _entity_id(doc_id: str) -> int | None:
 
 
 def _documents(bundle: SnapshotBundle) -> list[dict[str, Any]]:
-    """索引文本 = 名称 + 业务名 + 别名 + 描述。**不索引样例值**（会频繁变化）。"""
+    """索引文本 = 名称 + 业务名 + 别名 + 描述。**不索引样例值**（会频繁变化）。
+
+    **关系不进向量库**：它的文本只有 `a.b->c.d` 这种物理名，语义上空空如也，
+    丢进向量检索只会按字符巧合撞进来（实测撞进来的是 `reviews->customers`，
+    和问题毫无关系，还挤掉了真正该给的枚举值）。关系改由 `recall._expand_relations`
+    按"命中了哪张表"确定性拉入。
+    """
     docs: list[dict[str, Any]] = []
-    for bucket, etype in (("terms", "term"), ("values", "value"), ("metrics", "metric"),
-                          ("relations", "relation")):
+    for bucket, etype in (("terms", "term"), ("values", "value"), ("metrics", "metric")):
         for item in getattr(bundle, bucket, []) or []:
             aliases = " ".join(item.get("aliases") or [])
             meta = item.get("meta") or {}
@@ -179,8 +183,3 @@ def embed(texts: list[str]) -> list[list[float]]:
         out.extend([d["embedding"] for d in sorted(data["data"], key=lambda x: x["index"])])
     return out
 
-
-def collection_fingerprint(snapshot_id: int) -> str:
-    """集合名 + 维度的指纹，写进 trace 用来说明"这轮用的哪个索引"。"""
-    raw = f"{COLLECTION_PREFIX}{snapshot_id}:{settings.embedding_model}:{settings.embedding_dimension}"
-    return hashlib.sha256(raw.encode()).hexdigest()[:12]

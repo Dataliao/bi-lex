@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from config.settings import settings
-from db.models import SchemaSnapshot
+from db.models import ProfSnapshot
 from db.session import system_session
 from telemetry.logger import get_logger
 
@@ -60,14 +60,25 @@ class ColdStartReport:
 
 
 def _source_label() -> str:
-    """数据源名用库名（`data_source.name` 只是给人看的标签，库名不会撒谎）。"""
-    return settings.business_db_url.database or "business_v2"
+    """数据源名用库名（`prof_source.name` 只是给人看的标签，库名不会撒谎）。"""
+    return settings.business_db_name or settings.db_identity()
 
 
 def _latest_snapshot_id() -> int | None:
     from profile.service import latest_schema_id
 
     return latest_schema_id()
+
+
+def _foreign_snapshots() -> list[str]:
+    """只用于日志：别的库留下的快照。查询失败不该挡住冷启动。"""
+    from profile.service import foreign_snapshot_identities
+
+    try:
+        return foreign_snapshot_identities()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取异库快照身份失败：{}", type(exc).__name__)
+        return []
 
 
 def _run_profile():
@@ -80,12 +91,14 @@ def _snapshot_counts(snapshot_id: int) -> tuple[int, int]:
     """已有快照时只报规模，不重采 —— 这两列在快照表上就有，不必解 JSON。"""
     try:
         with system_session() as s:
-            snap = s.get(SchemaSnapshot, snapshot_id)
+            snap = s.get(ProfSnapshot, snapshot_id)
             if snap is None:
                 return 0, 0
             return snap.table_count or 0, snap.column_count or 0
-    except Exception as exc:  # noqa: BLE001  只为打日志，读不到不该挡住启动
-        log.debug("读取画像快照规模失败：{}", type(exc).__name__)
+    except Exception as exc:  # noqa: BLE001  读不到不该挡住启动，但必须叫出来
+        # 这里曾经 `debug` 级别吞过一次真实故障：类名写错（`SchemaSnapshot`）导致
+        # "表=0 列=0" 这种假数字被当成正常输出印到启动日志里。
+        log.warning("读取画像快照规模失败：{}: {}", type(exc).__name__, exc)
         return 0, 0
 
 
@@ -125,6 +138,13 @@ def ensure_profile(
         )
 
     log.info("画像为空，开始冷启动画像：源={}", source)
+    foreign = _foreign_snapshots()
+    if foreign:
+        log.info(
+            "系统库里另有 {} 个库的画像快照（{}），不属于当前执行库，本次不复用",
+            len(foreign),
+            ", ".join(foreign),
+        )
     if not settings.secret_key.get_secret_value():
         # 画像第一步会把连接串密文写进 data_source。没有固定密钥就等于写了一条
         # 重启后解不开的记录 —— 只有 load_uri（迁移/校验脚本）会踩到，所以只告警不拦。

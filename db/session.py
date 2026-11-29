@@ -82,19 +82,6 @@ def readonly_business_conn() -> Iterator[Any]:
         conn.close()
 
 
-def assert_business_identity(expected: str) -> None:
-    """启动自检 / 画像前置检查。
-
-    expected 形如 `mysql:127.0.0.1:3306/business_v2`。
-    """
-    actual = settings.db_identity()
-    if expected.strip() and expected.strip() != actual:
-        raise DbIdentityMismatch(
-            f"画像库与执行库不一致：画像={expected} 执行={actual}。"
-            "这种组合会生成带错误类型假设的 SQL，而且执行不报错 —— 直接拒跑。"
-        )
-
-
 def ping_both() -> dict[str, str]:
     """/healthz 用：两边各打一次，结果只回状态不回口令。"""
     out: dict[str, str] = {}

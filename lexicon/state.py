@@ -1,11 +1,15 @@
-"""词典条目状态机（M3）。
+"""词典条目状态机（四态）。
 
-六态：`candidate → validating → active → stale → deprecated → rolled_back`
+`candidate → active → stale → deprecated`（`stale → active` 可回温，`deprecated → active` 可纠错）
 
-两条必须守住的规则（计划 §3.2 S5）：
-1. **迁移用显式字典**，不在代码里散落 if/else —— 非法迁移要抛异常，而不是被默默忽略；
-2. **冷启动一律 candidate**。任何"看起来能用就设 active"的捷径都会让审核形同虚设，
-   而审核是这套系统里唯一的成本闸门。
+相比旧版六态，砍掉两个**没有驱动流程**的状态：
+- `validating`：属于"回放验证中"，回放与变更集已随精简一并移除，留着就是永不为真的空态；
+- `rolled_back`：属于"整条变更集回滚"，没有版本表与变更集就没有这个语义，
+  作废即 `deprecated`（误删可 `deprecated → active` 恢复）。
+
+两条必须守住的规则：
+1. **迁移用显式字典**，非法迁移抛异常，不能被默默忽略；
+2. **冷启动一律 candidate**。任何"看起来能用就设 active"的捷径都会让审核形同虚设。
 """
 
 from __future__ import annotations
@@ -13,27 +17,22 @@ from __future__ import annotations
 from typing import Final
 
 STATES: Final[tuple[str, ...]] = (
-    "candidate",   # 新产出，未经证据复核
-    "validating",  # 正在回放/复核
-    "active",      # 生效，进入快照
-    "stale",       # 已过期/待复核：**降权但不摘出召回池**（S9 明确禁止"过期即下架"）
+    "candidate",   # 新产出，未经复核
+    "active",      # 生效，进入发布快照
+    "stale",       # 过期/待复核：**降权但不摘出召回池**
     "deprecated",  # 确认作废
-    "rolled_back", # 已被回滚（保留痕迹，不再参与检索）
 )
 
 TRANSITIONS: Final[dict[str, frozenset[str]]] = {
-    "candidate": frozenset({"validating", "deprecated"}),
-    "validating": frozenset({"active", "candidate", "deprecated"}),
-    "active": frozenset({"stale", "deprecated", "rolled_back"}),
+    "candidate": frozenset({"active", "deprecated"}),
+    "active": frozenset({"stale", "deprecated"}),
     "stale": frozenset({"active", "deprecated"}),
-    "deprecated": frozenset({"active"}),   # 误删可恢复，但要走一次显式迁移
-    "rolled_back": frozenset({"candidate"}),
+    "deprecated": frozenset({"active"}),
 }
 
-# 会进快照、被检索到的状态。
-# ⚠️ `stale` 在这里是**故意**的：S9 的禁止项是"过期即下架"，因为过期条目常常仍然正确，
-# 直接摘掉会误伤。它进快照但召回时按权重因子降权（`lexicon/freshness.py`）。
-RETRIEVABLE: Final[frozenset[str]] = frozenset({"active", "validating", "stale"})
+# 会进发布快照、被检索到的状态。
+# `stale` 仍在里面：作废需要人明确判断，不能靠时间自动下架。
+RETRIEVABLE: Final[frozenset[str]] = frozenset({"active", "stale"})
 
 
 class IllegalTransition(RuntimeError):

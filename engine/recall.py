@@ -20,7 +20,6 @@ from typing import Any
 
 from config.settings import settings
 from lexicon.ac import Automaton
-from lexicon.freshness import factor as freshness_factor
 from lexicon.store import SnapshotBundle, load_snapshot
 from lexicon.vector import VectorIndex
 from telemetry.logger import get_logger
@@ -38,6 +37,22 @@ EXPAND_RATIO = 0.5  # 联动补入的取值，分数打这个折
 EXPAND_MAX_VALUES = 6  # 每列最多补几个取值（枚举列通常 ≤8 个）
 MAX_VECTOR_VALUES_PER_COLUMN = 2  # 向量召回的取值每列最多留几个
 TIE_MARGIN = 0.05  # 相似度差在 5% 内视为并列，全部作为候选
+
+# 中文没有分词，插一个修饰词就会让精确匹配整条断掉：
+#   别名「一级分类」 vs 问题「一级商品分类」→ 子串不成立，召回为空。
+# 解法不是上 n-gram（`ac.py` 开头已写明它会稀释 Top-N），而是**去修饰词后二次扫描**：
+# 索引侧给长别名生成一份"去修饰词"变体，查询侧对问题也做同样处理，各扫一遍取高分。
+COMPRESS_TOKENS = ("商品", "所有", "每个", "各个", "分别", "一共", "请问", "一下", "的", "了")
+COMPRESS_MIN_LEN = 4  # 短别名（"金额"）不生成变体，否则压缩后退化成单字
+COMPRESS_KEEP_RATIO = 0.6  # 压缩后至少保留 60% 的字：「商品金额」→「金额」被这条挡掉
+COMPRESS_PRIORITY = 0.95  # 压缩命中的分数略低于原样命中，保持"精确优先"
+COMPRESS_MIN_SPAN = 4  # 压缩文本里只认长度 ≥4 的命中：2 字的"金额""分类"纯属噪声
+
+# 关系边没有任何文本特征（名字是 a.b->c.d），过去只靠向量召回，结果是随机串门。
+# 改成确定性规则：**命中了哪张表，就带上这张表的边**，分数按子列命中打折。
+RELATION_RATIO = 0.7
+MAX_RELATION_EXPAND = 8
+MAX_EDGES_PER_TABLE = 2  # 每张命中表最多带 2 条边，防止一张表占满名额
 
 WEIGHTS = {
     "business_name": 1.0,
@@ -133,6 +148,14 @@ def _build_index(bundle: SnapshotBundle) -> tuple[Automaton, dict[int, dict[str,
         return ac, items
 
 
+def _compress(text: str) -> str:
+    """去掉修饰词/虚词。只用于"原样匹配不够用"时的兜底扫描，不参与索引主路径。"""
+    out = text
+    for token in COMPRESS_TOKENS:
+        out = out.replace(token, "")
+    return out
+
+
 def _patterns(item: dict[str, Any], etype: str) -> list[tuple[str, float]]:
     out: list[tuple[str, float]] = []
     name = item.get("name") or ""
@@ -149,14 +172,41 @@ def _patterns(item: dict[str, Any], etype: str) -> list[tuple[str, float]]:
         out.append((column, WEIGHTS["column"]))
     if table and column:
         out.append((f"{table}.{column}", WEIGHTS["full_name"]))
+    if etype == "term" and not column and table:
+        # 表级条目（如 categories = 商品分类）：表名本身也要能被问到。
+        # 过去只给 `表.列` 建索引，导致"品牌""分类"这类只提到表的问法一条都命中不了，
+        # 关联边也就拉不进来 —— 7 道认输题里 6 道卡在这一步。
+        out.append((table, WEIGHTS["column"]))
     if etype == "value":
         value = str((item.get("meta") or {}).get("value") or "")
         # 纯数字的枚举值（1/2/3）进索引只会误伤问题里的数字
         if len(value) >= MIN_VALUE_PATTERN_LEN and not value.isdigit():
             out.append((value, WEIGHTS["value"]))
     if etype == "relation":
-        out.clear()  # 关系名是 a.b->c.d 形式，命中它没有意义
+        # 关系名是 a.b->c.d 形式，命中它没有意义。
+        # 关系改由 `_expand_relations` 按"命中了哪张表"确定性拉入，不再依赖向量瞎撞。
+        return []
+    out.extend(_compressed_variants(out))
     return out
+
+
+def _compressed_variants(patterns: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """给长别名补一份"去修饰词"变体，覆盖别名里带修饰词的少数情况。
+
+    保留比（0.6）是防退化的闸：`商品金额`(4) → `金额`(2) 只留 50%，被拒；
+    `一级商品分类`(6) → `一级分类`(4) 留 67%，收下。
+    """
+    extra: list[tuple[str, float]] = []
+    for pattern, weight in patterns:
+        if len(pattern) < COMPRESS_MIN_LEN:
+            continue
+        squeezed = _compress(pattern)
+        if squeezed == pattern or len(squeezed) < COMPRESS_MIN_LEN - 1:
+            continue
+        if len(squeezed) < COMPRESS_KEEP_RATIO * len(pattern):
+            continue
+        extra.append((squeezed, round(weight * COMPRESS_PRIORITY, 3)))
+    return extra
 
 
 def _vector_index(bundle: SnapshotBundle) -> VectorIndex:
@@ -172,20 +222,23 @@ def _vector_index(bundle: SnapshotBundle) -> VectorIndex:
 # ----------------------------------------------------------------------
 # 召回
 # ----------------------------------------------------------------------
-def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: bool = True) -> RecallResult:
-    bundle = bundle or load_snapshot()
-    if bundle is None:
-        return RecallResult(snapshot_id=-1, vector_note="无快照")
-
-    ac, items = _build_index(bundle)
-    scored: dict[int, RecallHit] = {}
-
-    for m in ac.scan(question):
+def _scan_into(
+    ac: Automaton,
+    items: dict[int, dict[str, Any]],
+    text: str,
+    priority: float,
+    scored: dict[int, RecallHit],
+    *,
+    min_span: int = 1,
+) -> None:
+    """扫一遍文本，把命中写进 `scored`（同一条目保留高分）。"""
+    for m in ac.scan(text):
+        if m.span < min_span:
+            continue
         item = items.get(m.entity_id)
         if item is None:
             continue
-        # 时效降权：过期条目仍然命中，只是排序往后（S9：过期即下架会误伤）
-        score = PRIORITY_EXACT * m.weight * freshness_factor(item)
+        score = PRIORITY_EXACT * priority * m.weight
         cur = scored.get(m.entity_id)
         if cur is None or score > cur.score:
             scored[m.entity_id] = RecallHit(
@@ -196,6 +249,24 @@ def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: b
                 source="exact",
                 item=item,
             )
+
+
+def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: bool = True) -> RecallResult:
+    bundle = bundle or load_snapshot()
+    if bundle is None:
+        return RecallResult(snapshot_id=-1, vector_note="无快照")
+
+    ac, items = _build_index(bundle)
+    scored: dict[int, RecallHit] = {}
+
+    _scan_into(ac, items, question, 1.0, scored)
+    # 再扫一遍"去修饰词"的问题：中文没有分词，"一级商品分类" 断成 "一级分类" 才能命中。
+    # 不设启用门槛（过去"命中不足才兜底"会让表级条目一命中就永远走不到这一步），
+    # 改用 **长度闸**控制噪声：压缩文本里只认 4 字以上的命中，
+    # 这样"一级分类""销售渠道"这类真词能进来，而"金额""分类"这种碎片进不来。
+    squeezed = _compress(question)
+    if squeezed and squeezed != question:
+        _scan_into(ac, items, squeezed, COMPRESS_PRIORITY, scored, min_span=COMPRESS_MIN_SPAN)
 
     result = RecallResult(snapshot_id=bundle.snapshot_id)
 
@@ -223,6 +294,7 @@ def recall(question: str, bundle: SnapshotBundle | None = None, *, use_vector: b
 
     merged = sorted(scored.values(), key=lambda h: (-h.score, h.entity_id))
     merged = _expand_column_values(merged, bundle, items)
+    merged = _expand_relations(merged, bundle)
     merged = _limit_value_noise(merged)
     result.hits = merged[:TOP_N]
     result.candidates = _disambiguate(question, bundle, result.hits)
@@ -273,6 +345,74 @@ def _expand_column_values(
             )
     # 必须重排：补入的取值（0.5 分）要压过无关的向量噪声（0.4 分），
     # 否则它们会排在 TOP_N 之外被截掉 —— 那就等于没补。
+    return sorted(hits + extra, key=lambda h: (-h.score, h.entity_id))
+
+
+def _expand_relations(hits: list[RecallHit], bundle: SnapshotBundle) -> list[RecallHit]:
+    """命中了某张表的列，就把这张表的关联边一起带上。
+
+    为什么不给关系条目建检索词：它的名字是 `categories.parent_id->categories.category_id`，
+    没有自然语言形态，硬造 pattern 只会是臆造。而"提了某张表就该看到它的 JOIN 路径"
+    是确定性的、可解释的规则 —— 比让向量去猜强得多。
+    过去关系只能靠向量撞进来，实测撞进来的是 `reviews->customers`（和问题毫无关系）。
+    """
+    relations = getattr(bundle, "relations", None) or []
+    if not relations:
+        return hits
+
+    # 表 → 该表最高命中分（用来给边定档：边不该比引出它的列还高）
+    # 只认"带列"的命中：表级条目（`商品` = products）几乎每题都会命中，
+    # 若让它也拉边，每道题都会多出四五条无关 JOIN，把真正该给的列挤出 Top-N。
+    table_score: dict[str, float] = {}
+    for hit in hits:
+        table = hit.item.get("table")
+        if not table or hit.entity_type == "relation":
+            continue
+        if hit.entity_type == "term" and not hit.item.get("column"):
+            continue
+        table_score[table] = max(table_score.get(table, 0.0), hit.score)
+
+    if not table_score:
+        return hits
+
+    seen = {h.entity_id for h in hits}
+    # 按"引出它的那张表"分组，而不是把所有边拉平排序：
+    # 拉平排序时 `order_items`（1.0 分）一家就能占满 8 个名额，
+    # 把 `categories` 的自关联挤出去 —— 而自关联恰恰是"一级分类"那类题唯一的解法。
+    by_table: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+    for rel in relations:
+        meta = rel.get("meta") or {}
+        child, parent = meta.get("child"), meta.get("parent")
+        if not child or not parent or rel["id"] in seen:
+            continue
+        child_score = table_score.get(child[0], 0.0)
+        parent_score = table_score.get(parent[0], 0.0)
+        if child_score <= 0 and parent_score <= 0:
+            continue
+        seen.add(rel["id"])
+        anchor_table = child[0] if child_score >= parent_score else parent[0]
+        by_table.setdefault(anchor_table, []).append((max(child_score, parent_score), rel))
+
+    # 轮转取边：先给每张表各取 1 条，再取第 2 条，直到名额用完。
+    for edges in by_table.values():
+        edges.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    ordered_tables = sorted(by_table, key=lambda t: (-by_table[t][0][0], t))
+    extra: list[RecallHit] = []
+    for round_no in range(MAX_EDGES_PER_TABLE):
+        for table in ordered_tables:
+            edges = by_table[table]
+            if round_no >= len(edges):
+                continue
+            anchor, rel = edges[round_no]
+            extra.append(
+                RecallHit(
+                    entity_id=rel["id"], name=rel.get("name", ""), entity_type="relation",
+                    score=round(anchor * RELATION_RATIO, 4), source="expand", item=rel,
+                )
+            )
+            if len(extra) >= MAX_RELATION_EXPAND:
+                return sorted(hits + extra, key=lambda h: (-h.score, h.entity_id))
+
     return sorted(hits + extra, key=lambda h: (-h.score, h.entity_id))
 
 

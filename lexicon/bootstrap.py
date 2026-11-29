@@ -14,14 +14,18 @@ import re
 
 from typing import Any
 
-from db.models import ColumnProfile, EnumProfile, SchemaSnapshot, RelationCandidate
+from sqlalchemy import select
+
+from db.models import RETRIEVABLE, Entry, ProfColumn, ProfEnum, ProfSnapshot, ProfRelation
 from db.session import system_session
-from db.models import LexEvidence
+from db.models import Evidence
+from lexicon.state import IllegalTransition
 from lexicon.store import (
     SnapshotBundle,
     add_alias,
     add_evidence,
     build_snapshot,
+    transition,
     upsert_entity,
 )
 from telemetry.logger import get_logger
@@ -32,13 +36,13 @@ log = get_logger(__name__)
 def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
     """把某个画像快照灌成词典条目，然后生成词典快照。幂等：重复跑不会产生重复条目。"""
     with system_session() as s:
-        schema = s.get(SchemaSnapshot, snapshot_id)
+        schema = s.get(ProfSnapshot, snapshot_id)
         if schema is None:
             raise ValueError(f"画像快照不存在：{snapshot_id}")
 
-        columns = s.query(ColumnProfile).filter_by(schema_snapshot_id=snapshot_id).all()
-        enums = s.query(EnumProfile).filter_by(schema_snapshot_id=snapshot_id).all()
-        relations = s.query(RelationCandidate).filter_by(schema_snapshot_id=snapshot_id).all()
+        columns = s.query(ProfColumn).filter_by(snapshot_id=snapshot_id).all()
+        enums = s.query(ProfEnum).filter_by(snapshot_id=snapshot_id).all()
+        relations = s.query(ProfRelation).filter_by(snapshot_id=snapshot_id).all()
 
         created = updated = 0
         for col in columns:
@@ -72,13 +76,40 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
                     support={
                         "null_rate": float(col.null_rate) if col.null_rate is not None else None,
                         "distinct": col.distinct_count,
-                        "samples": col.sample_values or [],
+                        "samples": col.samples or [],
                         "semantic_type": col.semantic_type,
                     },
                     source={"type": "profile", "snapshot_id": snapshot_id,
                             "table": col.table_name, "column": col.column_name},
                     confidence=_confidence(col),
                 )
+
+        # 表级条目：过去冷启动只搬列，`orders`/`brands`/`categories` 这些表本身不算条目，
+        # 于是"品牌""分类"这类只提到表的问法一条都命中不了 —— 表没命中，关联边也拉不进来。
+        # 表注释是画像里现成的事实（`商品分类表（两级，自关联）`），搬过来就能算条目，
+        # 完全符合"只做可核验的事实搬运"这条约束。
+        for tbl in schema.content.get("tables") or []:
+            tname = tbl.get("name")
+            if not tname:
+                continue
+            comment = _clean_comment(tbl.get("comment"))
+            business = _table_business_name(comment)
+            entity, is_new = upsert_entity(
+                s,
+                entity_type="term",
+                name=tname,
+                table_name=tname,
+                column_name=None,
+                business_name=business,
+                biz_desc=comment,
+                source="profile",
+                confidence=1.0,
+            )
+            created += int(is_new)
+            updated += int(not is_new)
+            add_alias(s, entity.id, tname, alias_type="term")
+            if business:
+                add_alias(s, entity.id, business, alias_type="term")
 
         label_cache: dict[tuple[str, str], dict[str, str]] = {}
         for enum in enums:
@@ -116,27 +147,54 @@ def bootstrap_from_profile(snapshot_id: int) -> SnapshotBundle:
                     source={"type": "profile", "snapshot_id": snapshot_id},
                 )
 
-        for rel in relations:
-            entity, is_new = upsert_entity(
-                s,
-                entity_type="relation",
-                name=f"{rel.child_table}.{rel.child_column}->{rel.parent_table}.{rel.parent_column}",
-                table_name=rel.child_table,
-                column_name=rel.child_column,
-                biz_desc=rel.reason or "",
-                meta={
-                    "child": [rel.child_table, rel.child_column],
-                    "parent": [rel.parent_table, rel.parent_column],
-                    "kind": rel.kind,
-                },
-                source="profile",
-                confidence=float(rel.confidence) if rel.confidence is not None else 1.0,
-            )
-            created += int(is_new)
-            updated += int(not is_new)
+        # 关系不进词典表：它归画像域（prof_relation）且由 `build_snapshot` 物化进发布内容。
+        # 旧库把 relation 当第四类条目存，与 relation_candidate 形成两份副本 —— 精简时删掉了。
+        _ = relations
 
-    log.info("冷启动：新建 {} 条 / 命中 {} 条", created, updated)
+        retired = _retire_foreign_entries(s, schema.content)
+
+    log.info("冷启动：新建 {} 条 / 命中 {} 条 / 退役异库条目 {} 条", created, updated, retired)
     return build_snapshot(created_by="bootstrap", note=f"from profile snapshot {snapshot_id}")
+
+
+def _retire_foreign_entries(session: Any, content: dict[str, Any]) -> int:
+    """把「不属于当前业务库」的存量条目置为 deprecated，返回退役条数。
+
+    词典表按 (type, name, scope) 唯一，而 scope 目前统一 `shared` —— 换库之后，
+    旧库的表名/列名条目仍然在 RETRIEVABLE 里，照样会被物化进发布快照。
+    后果不是报错，是召回命中一张新库根本不存在的表，于是写出整条都错、却"看起来正常"的 SQL。
+
+    判定只看表名在不在当前 schema：表名是跨库最不可能巧合相同的东西，
+    比按 source 字段或时间戳猜要可靠。
+    """
+    tables = {t.get("name") for t in (content.get("tables") or []) if t.get("name")}
+    if not tables:
+        # schema 为空时不动手：宁可留旧条目，也不能因为一次采集失败把词典清空
+        log.warning("当前画像没有表，跳过异库条目退役（避免误清空词典）")
+        return 0
+
+    pending = session.execute(
+        select(Entry).where(
+            Entry.status.in_(tuple(RETRIEVABLE)),
+            Entry.table_name.is_not(None),
+        )
+    ).scalars().all()
+
+    retired = 0
+    for entry in pending:
+        if entry.table_name in tables:
+            continue
+        try:
+            transition(
+                session, entry, "deprecated",
+                operator="bootstrap", reason=f"表 {entry.table_name} 不在当前业务库",
+            )
+            retired += 1
+        except IllegalTransition as exc:  # 状态机不允许时如实报出，不静默跳过
+            log.warning("条目 {} 无法退役：{}", entry.name, exc)
+    if retired:
+        log.info("退役 {} 条不属于当前业务库的词典条目（表不在当前 schema）", retired)
+    return retired
 
 
 def _column_comment(content: dict[str, Any], table: str, column: str) -> str:
@@ -148,8 +206,6 @@ def _column_comment(content: dict[str, Any], table: str, column: str) -> str:
                 return c.get("comment") or ""
     return ""
 
-
-PUNCT = "，。；：、（）()《》【】,.;:()<>"
 
 # "1=一级分类" / "1青铜" 两种写法都认；只取"数字 + 中文/字母"这一种模式，避免误伤普通句子
 _ENUM_PAIR = re.compile(r"(\d+)\s*[=＝:：]?\s*([\u4e00-\u9fff][\u4e00-\u9fffA-Za-z]{0,5})")
@@ -218,12 +274,31 @@ def _short_business_name(definition: str | None) -> str | None:
     return head
 
 
+def _table_business_name(comment: str | None) -> str | None:
+    """表注释 → 业务叫法："商品分类表（两级，自关联）" → "商品分类"。
+
+    只去掉类型后缀和括号补充，不做任何改写 —— 括号里那句"两级，自关联"是说明，
+    不是名字（硬塞进名字会把"商品分类两级自关联"变成检索词，谁都命中不了）。
+    """
+    if not comment:
+        return None
+    head = comment.split("（", 1)[0].split("(", 1)[0].strip()
+    for suffix in ("主表", "明细表", "表"):
+        if head.endswith(suffix) and len(head) > len(suffix):
+            head = head[: -len(suffix)]
+            break
+    head = head.strip()
+    if not (2 <= len(head) <= 12):
+        return None
+    return head
+
+
 def _clean_comment(comment: str) -> str | None:
     text = (comment or "").strip()
     return text or None
 
 
-def _fact_claim(col: ColumnProfile) -> str:
+def _fact_claim(col: ProfColumn) -> str:
     """事实型断言。**每个数字都必须能在 support 里找到**（S4 验收①的扫描对象）。"""
     bits = [f"{col.table_name}.{col.column_name} 类型 {col.data_type}"]
     if col.semantic_type:
@@ -238,16 +313,16 @@ def _fact_claim(col: ColumnProfile) -> str:
 def _evidence_changed(session, entity_id: int, claim: str) -> bool:
     """同一 kind 的最近一条断言语义相同就不重复写 —— 重跑不该把版本历史灌满。"""
     latest = (
-        session.query(LexEvidence)
-        .filter_by(entity_id=entity_id, kind="schema_fact")
-        .order_by(LexEvidence.seq.desc())
+        session.query(Evidence)
+        .filter_by(entry_id=entity_id, kind="schema_fact")
+        .order_by(Evidence.seq.desc())
         .first()
     )
     return latest is None or latest.claim != claim
 
 
-def _confidence(col: ColumnProfile) -> float:
-    """画像阶段算好的置信度（乘积式），存在 naming_features 里，这里只取出来。"""
-    features = col.naming_features or {}
+def _confidence(col: ProfColumn) -> float:
+    """画像阶段算好的置信度（乘积式），存在 naming 里，这里只取出来。"""
+    features = col.naming or {}
     value = features.get("confidence")
     return float(value) if isinstance(value, (int, float)) else 1.0

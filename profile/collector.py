@@ -20,14 +20,14 @@ from typing import Any
 from sqlalchemy import text
 
 from db.models import (
-    ColumnProfile,
-    DataSource,
-    EnumProfile,
-    ProfileRun,
-    RelationCandidate,
-    SchemaSnapshot,
-    SensitiveRule,
+    ProfColumn,
+    ProfSource,
+    ProfEnum,
+    ProfRelation,
+    ProfSnapshot,
 )
+from datetime import datetime
+
 from db.session import readonly_business_conn, system_session
 from profile.relations import RelationEdge, infer_relations, summarize
 from profile.semantics import classify_semantic_type, column_confidence, naming_features
@@ -304,7 +304,7 @@ def _quality_score(tables: dict[str, TableFact]) -> float:
 # --------------------------------------------------------------------------
 # 落库
 # --------------------------------------------------------------------------
-def run_profile(name: str = "business_v2") -> ProfileResult:
+def run_profile(name: str | None = None) -> ProfileResult:
     from config.settings import settings
     from profile.source import ensure_source
 
@@ -333,34 +333,38 @@ def run_profile(name: str = "business_v2") -> ProfileResult:
     }
 
     with system_session() as s:
-        ds = s.query(DataSource).filter_by(db_identity=identity).one()
-        run = ProfileRun(data_source_id=ds.id, status="running", stats=stats)
-        s.add(run)
-        s.flush()
+        ds = s.query(ProfSource).filter_by(db_identity=identity).one()
 
         existing = (
-            s.query(SchemaSnapshot).filter_by(content_hash=content_hash).one_or_none()
+            s.query(ProfSnapshot)
+            .filter_by(source_id=ds.id, content_hash=content_hash)
+            .one_or_none()
         )
         reused = existing is not None
         if reused:
             snap = existing
             log.info("结构未变化，复用快照 {}（不新增版本）", snap.id)
         else:
-            snap = SchemaSnapshot(
-                profile_run_id=run.id,
+            snap = ProfSnapshot(
+                source_id=ds.id,
                 content=content,
                 content_hash=content_hash,
                 table_count=len(tables),
                 column_count=sum(len(t.columns) for t in tables.values()),
                 fk_count=rel_stats.get("fk", 0),
+                status="running",
+                stats=stats,
             )
             s.add(snap)
             s.flush()
             _persist_facts(s, snap.id, tables, relations)
 
-        run.status = "done"
-        run.stats = {**stats, "reused": reused, "schema_hash": content_hash[:16]}
-        snapshot_id, run_id = snap.id, run.id
+        snap.status = "ok"
+        snap.stats = {**stats, "reused": reused, "schema_hash": content_hash[:16]}
+        snap.finished_at = datetime.now()
+        snapshot_id = snap.id
+        # 采集批次已并入结构快照：`profile_run_id` 与快照同 id（不再是两张表）
+        run_id = snap.id
 
     log.info(
         "画像完成 snapshot={} 表={} 列={} 关系={}(通过 {}/{}) 质量={} 复用={}",
@@ -377,35 +381,28 @@ def _persist_facts(s, snapshot_id: int, tables, relations) -> None:
     for tname, table in tables.items():
         for col in table.columns:
             s.add(
-                ColumnProfile(
-                    schema_snapshot_id=snapshot_id, table_name=tname, column_name=col.name,
+                ProfColumn(
+                    snapshot_id=snapshot_id, table_name=tname, column_name=col.name,
                     data_type=col.column_type, null_rate=col.null_rate,
                     distinct_count=col.distinct_count, min_value=col.min_value,
-                    max_value=col.max_value, sample_values=col.samples,
-                    semantic_type=col.semantic_type, naming_features=col.features,
+                    max_value=col.max_value, samples=col.samples,
+                    semantic_type=col.semantic_type, naming=col.features,
+                    # 脱敏规则是列属性，不再单独建表（旧 sensitive_rule 已合并）
+                    pii_rule=col.sensitive,
                 )
             )
             if col.enum_values:
                 total = sum(c for _, c in col.enum_values) or 1
                 for value, freq in col.enum_values:
                     s.add(
-                        EnumProfile(
-                            schema_snapshot_id=snapshot_id, table_name=tname,
+                        ProfEnum(
+                            snapshot_id=snapshot_id, table_name=tname,
                             column_name=col.name, value=value, freq=freq,
                             ratio=round(freq / total, 5),
                         )
                     )
-            if col.sensitive:
-                exists = (
-                    s.query(SensitiveRule)
-                    .filter_by(table_name=tname, column_name=col.name)
-                    .one_or_none()
-                )
-                if exists is None:
-                    s.add(SensitiveRule(table_name=tname, column_name=col.name, rule_type=col.sensitive))
-
     for edge in relations:
-        s.add(RelationCandidate(schema_snapshot_id=snapshot_id, **edge.as_row()))
+        s.add(ProfRelation(snapshot_id=snapshot_id, **edge.as_row()))
 
 
 def _build_content(identity: str, tables, relations: list[RelationEdge]) -> dict[str, Any]:

@@ -7,7 +7,7 @@
 
 设计边界：
 - 本文件**只做进程编排**（参数解析 → uvicorn.run），不承载任何业务与取数逻辑。
-  HTTP 路由在 `api/main.py`，取数在 `api/service.py`，配置在 `config/settings.py`。
+  HTTP 装配在 `api/main.py`，取数在 `api/services/`，配置在 `config/settings.py`。
 - 默认值与仓库唯一配置源保持一致：host/port 读 settings，不在代码里另立一套常量。
 """
 
@@ -78,10 +78,10 @@ def run(args: argparse.Namespace) -> int:
 
 def _preflight() -> int:
     """复用启动自检：任何一条不满足都不该让服务起来（带病启动后面每个阶段都难查）。"""
-    from api import service
+    from api.services import health as health_service
 
     try:
-        result = service.startup_check()
+        result = health_service.startup_check()
     except Exception as exc:  # noqa: BLE001
         print(f"[main] 启动自检失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
