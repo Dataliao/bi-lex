@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from lexicon.alias_seed import SEED, align_alias_status, load_alias_seed  # noqa: E402
 from lexicon.store import build_snapshot  # noqa: E402
